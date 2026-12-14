@@ -494,6 +494,7 @@ void glEnable(GLenum cap) {
     fp_flush_immediate_batch();
     if(cap == GL_DEBUG_OUTPUT && !debug) return;
     if(is_fixed_function_cap(cap)) {
+        fp_set_fixed_lighting_cap(cap, true);
         if(cap == GL_TEXTURE_2D) {
             fp_set_texture_enabled(true);
             fp_dl_capture_texture_enable(true);
@@ -525,6 +526,7 @@ void glDisable(GLenum cap) {
     }
     fp_flush_immediate_batch();
     if(is_fixed_function_cap(cap)) {
+        fp_set_fixed_lighting_cap(cap, false);
         if(cap == GL_TEXTURE_2D) {
             fp_set_texture_enabled(false);
             fp_dl_capture_texture_enable(false);

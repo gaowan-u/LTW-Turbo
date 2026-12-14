@@ -128,8 +128,7 @@ GLESOVERRIDE(glDrawArrays)
 GLESOVERRIDE(glDrawElements)
 GLESOVERRIDE(glSampleCoverage)
 GLESOVERRIDE(glFlush)
-// 桌面固定管线光照/雾——GLES 无此 API，MC 每帧调用的穿透调用是
-// 1282 刷屏真凶（见 stubs.c 顶部注释），no-op 硬拦截。
+// 桌面固定管线光照/雾——灯光状态由 fixed_pipeline_gl.c 记录；雾继续拦截。
 GLESOVERRIDE(glLightf)
 GLESOVERRIDE(glLightfv)
 GLESOVERRIDE(glLighti)
@@ -138,6 +137,7 @@ GLESOVERRIDE(glLightModelf)
 GLESOVERRIDE(glLightModelfv)
 GLESOVERRIDE(glLightModeli)
 GLESOVERRIDE(glLightModeliv)
+GLESOVERRIDE(glColorMaterial)
 GLESOVERRIDE(glFogf)
 GLESOVERRIDE(glFogfv)
 GLESOVERRIDE(glFogi)

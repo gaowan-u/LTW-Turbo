@@ -320,6 +320,24 @@ void glNormalPointer(GLenum type, GLsizei stride, const void* pointer) {
     if(!current_context) return;
     fp_normal_pointer(type, stride, pointer);
 }
+
+void glColorMaterial(GLenum face, GLenum mode) {
+    if(!current_context) return;
+    fp_flush_immediate_batch();
+    fp_set_color_material(face, mode);
+}
+
+void glLightfv(GLenum light, GLenum pname, const GLfloat* params) {
+    if(!current_context) return;
+    fp_flush_immediate_batch();
+    fp_lightfv(light, pname, params);
+}
+
+void glLightModelfv(GLenum pname, const GLfloat* params) {
+    if(!current_context) return;
+    fp_flush_immediate_batch();
+    fp_light_modelfv(pname, params);
+}
 // glClientActiveTexture 决定 glTexCoordPointer / glEnableClientState(GL_TEXTURE_COORD_ARRAY)
 // 作用于哪个纹理单元。GLES 没有此入口，桌面 MC 1.12 用它在 unit1 上设置
 // 光照贴图坐标；这里记录单元选择，fixed_pipeline.c 只消费 unit0 的坐标。
