@@ -475,13 +475,9 @@ static bool fp_client_uv1_active = false;
 // 坐标（桌面固定管线同样如此）。绘制时用"最近一次方块渲染的首顶点
 // lightmap UV"做常量采样，实体整体亮度随场景昼夜变化。
 static bool fp_lightmap_const_active = false;
-// MathCode 2026-09-28 手持/掉落物亮度根因修复(#2)——Tessellator 物品路径
-// 的一次性常量 lightmap。RenderItem.renderModel（手持/掉落物）用
-// DefaultVertexFormats.ITEM（无 index-1 UV）走 Tessellator →
-// fp_prepare_client_arrays，既无顶点 UV1 也不在 DL 回放段，
-// fp_lightmap_const_active 恒假 → uselightmap=0 → 物品全亮。
-// 物品真实光照由 ItemRenderer.setLightmap 以 mc2f 给出（fp_multi_lm_uv），
-// 这里在本次绘制把它当作一次性常量 lightmap 应用，画完由 draw 包装器清除。
+// Tessellator 的 ITEM 顶点格式没有 UV1，手持物和背包图标都由下方的绘制分支
+// 设置常量 lightmap。透视世界绘制读取 fp_cur_lm_uv；正交 GUI 绘制读取满亮镜像。
+// 每笔绘制后由 draw 包装器清除 fp_lightmap_const_active，避免影响后续绘制。
 static bool fp_const_from_draw = false;
 // 最近一次方块渲染首顶点的 lightmap UV（归一化 0-1），由
 // fp_upload_client_arrays 在 CPU 路径拷贝（数据在绘制时刻仍有效）。
@@ -622,6 +618,13 @@ static const GLfloat fp_gui_light_expected[2][3] = {
     { 0.02867f, -0.92737f, -0.37303f}
 };
 
+static bool fp_is_orthographic_projection(void) {
+    const GLfloat* projection = fp_matrix_stack[FP_MATRIX_PROJECTION]
+                                               [fp_matrix_top[FP_MATRIX_PROJECTION]];
+    return fabsf(projection[11]) < 1.0e-5f &&
+           fabsf(projection[15] - 1.0f) < 1.0e-5f;
+}
+
 static bool fp_gui_standard_lighting(void) {
     if(!fp_lighting_enabled || !fp_color_material_enabled || !fp_color_material_configured ||
        !fp_light_enabled[0] || !fp_light_enabled[1] ||
@@ -642,9 +645,7 @@ static bool fp_gui_standard_lighting(void) {
         }
     }
 
-    const GLfloat* projection = fp_matrix_stack[FP_MATRIX_PROJECTION]
-                                               [fp_matrix_top[FP_MATRIX_PROJECTION]];
-    return fabsf(projection[11]) < 1.0e-5f && fabsf(projection[15] - 1.0f) < 1.0e-5f;
+    return fp_is_orthographic_projection();
 }
 
 void fp_set_fixed_lighting_cap(GLenum cap, bool enabled) {
@@ -2599,24 +2600,13 @@ bool fp_prepare_client_arrays(GLsizei count) {
     //   ITEM       = POS(12) COL@12 TEX@16 NORMAL@24  → coloff(12) < u0off(16)
     //   云/其他    = POS(12) TEX@12 COL@20 NORMAL@24  → u0off(12) < coloff(20)
     // ITEM 特征：颜色元素在纹理元素之前（coloff < u0off）。
-    if(!fp_client_uv1_active && looks_item && fp_cur_lm_valid && fp_bound_texture1 != 0) {
-        // MathCode 2026-10-04【根因修复】——GUI 段图标恒用满亮 (240,240)：
-        // GuiInventory 玩家模型渲染会 setLightmap(玩家位置光照，夜间 (0,240))
-        // 覆盖持久镜像，玩家模型之后的图标采样夜空暗行 → 图标随天黑变暗
-        // （白天 texel(0,15) 亮所以假性正常）。现在按 fp_lightmap_enabled()
-        // 区分：GUI 段（unit1 disabled）→ 用 GUI 独立镜像（恒 (240,240)，
-        // 不被世界光照污染）；世界段（enabled，掉落物/手持）→ 真实光照。
-        // MathCode 2026-10-05【进世界首帧 hotbar 黑根因修复】——game22:4705
-        // 铁证：Zalith+OptiFine G5 的 hotbar HUD 物品渲染【不发】
-        // setLightmap(240,240)（全文第一条 mc2f_gui 在 29476=背包打开处），
-        // HUD 物品光照完全依赖粘性 cur——而 cur 在进世界时被实体 mc2f(0,240)
-        // 甚至 (0,0)（game22:5286）覆盖 → hotbar 图标消费夜空暗行 →
-        // 进世界即黑夜时 hotbar 默认黑，开/关背包（发 240,240）后"刷新"恢复。
-        // 桌面语义目标 = HUD 物品满亮（桌面 vanilla 每物品都设 240,240），
-        // 故 Tessellator ITEM 笔一律优先 GUI 镜像（初始即满亮，见
-        // fp_gui_lm_valid=true 初始化）。掉落物/手持/实体全部在 DL 回放段
-        // 消费，不走本路径，昼夜亮度不受影响（game22 的 dlent 段验证）。
-        if(fp_gui_lm_valid) {
+    bool use_gui_lightmap = fp_is_orthographic_projection() && fp_gui_lm_valid;
+    if(!fp_client_uv1_active && looks_item && fp_bound_texture1 != 0 &&
+       (use_gui_lightmap || fp_cur_lm_valid)) {
+        // GUI 图标和世界中的手持/掉落物都使用 ITEM 顶点格式。用投影类型区分：
+        // 正交投影的 GUI（包括没有单独发满亮坐标的 hotbar）使用独立满亮镜像；
+        // 透视投影的世界物品使用有效的当前世界 lightmap，保持夜间变暗。
+        if(use_gui_lightmap) {
             fp_last_lightmap_uv_snap[0] = fp_gui_lm_uv[0] / 16.0f;
             fp_last_lightmap_uv_snap[1] = fp_gui_lm_uv[1] / 16.0f;
         } else {
@@ -2629,7 +2619,7 @@ bool fp_prepare_client_arrays(GLsizei count) {
         if(ltw_lightmap_trace) {
             LTW_ERROR_PRINTF("[LMT] draw_const uv=[%.3f %.3f] gui=%d",
                              fp_last_lightmap_uv_snap[0], fp_last_lightmap_uv_snap[1],
-                             fp_gui_lm_valid ? 1 : 0);
+                             use_gui_lightmap ? 1 : 0);
         }
         // MathCode 2026-10-04 [PIX2] 读回探针：GUI 满亮图标绘制时
         // A) 读回 unit1(lightmap) 纹理 texel(15,15) 的 GPU 实际内容；

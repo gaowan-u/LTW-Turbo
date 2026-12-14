@@ -113,8 +113,8 @@ extern float fp_multi_lm_uv[2];
 extern bool fp_multi_lm_valid;
 extern float fp_cur_lm_uv[2];
 extern bool fp_cur_lm_valid;
-// MathCode 2026-10-04：GUI 满亮独立镜像（unit1 disabled 窗口的 (240,240)），
-// 不被世界光照覆盖；looks_item 消费时按 fp_lightmap_enabled() 选择。
+// GUI 满亮独立镜像：只采集 unit1 disabled 窗口的 (240,240)，供正交 GUI ITEM 绘制；
+// 透视世界 ITEM 绘制读取当前世界光照坐标 fp_cur_lm_uv。
 extern float fp_gui_lm_uv[2];
 extern bool fp_gui_lm_valid;
 bool fp_lightmap_enabled(void);

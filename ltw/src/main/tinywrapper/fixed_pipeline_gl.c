@@ -219,12 +219,8 @@ bool fp_multi_lm_valid = false;
 // 天空/云的 mc2f 一次性消费修复（19c3d99）。
 float fp_cur_lm_uv[2] = {0.f, 0.f};
 bool fp_cur_lm_valid = false;
-// MathCode 2026-10-04【GUI 满亮独立镜像】——根因修复：GuiInventory 的玩家
-// 模型渲染会 setLightmap(玩家位置真实光照，夜间 (0,240))，把持久镜像里的
-// GUI 满亮 (240,240) 覆盖掉 → 玩家模型之后的图标全部采样夜空暗行（图标
-// 随天黑变暗，白天恰好看不出）。现把两者分存：GUI 镜像只收"unit1 disabled
-// 窗口的 (240,240)"（mc2f_gui），世界光照永远不碰它；looks_item 消费时按
-// fp_lightmap_enabled() 选镜像（GUI 段 disabled → 用 GUI 镜像）。
+// GUI ITEM 使用独立的满亮坐标，避免玩家模型的世界光照覆盖 GUI 图标状态。
+// 世界 ITEM 按透视投影读取 fp_cur_lm_uv；GUI ITEM 按正交投影读取此镜像。
 float fp_gui_lm_uv[2] = {240.f, 240.f};
 bool fp_gui_lm_valid = true;
 void glMultiTexCoord2f(GLenum texture, GLfloat s, GLfloat t) {
@@ -235,27 +231,20 @@ void glMultiTexCoord2f(GLenum texture, GLfloat s, GLfloat t) {
         // 用 unit1 传非光照数据（如 61680=0xF0F0 的纹理动画坐标），取到会
         // UV 错位采样 lightmap 亮区=物品发亮。只接受合法像素域。
         bool valid_domain = (s >= 0.f && s <= 240.f && t >= 0.f && t <= 240.f);
-        // MathCode 2026-09-28：GUIContainer.drawScreen 显式调用
-        // setLightmapTextureCoords(unit1, 240, 240) 让 GUI 物品满亮度，此时
-        // unit1 的 GL_TEXTURE_2D 处于 disabled（fp_lightmap_enabled()=false）。
-        // 桌面语义：当前 lightmap 坐标是粘性状态，ITEM 绘制沿用它——
-        // 所以 GUI 的 (240,240) 必须写进"持久镜像"，否则背包/物品栏物品会
-        // 沿用世界的昼夜值而随白天/黑夜变暗（game5 实锤）。
-        if(valid_domain && (fp_lightmap_enabled() || (s == 240.f && t == 240.f))) {
-            // 持久镜像：供 Tessellator 物品路径（ITEM 格式）读取（含 GUI 满亮）
+        bool lightmap_enabled = fp_lightmap_enabled();
+        // 世界绘制更新当前世界坐标；GUI 在 unit1 disabled 时发出的 (240,240)
+        // 单独更新 GUI 镜像。绘制时再按投影类型选择，防止 GUI 满亮泄漏到手持物。
+        if(valid_domain && lightmap_enabled) {
+            // 世界光照坐标：供透视投影中的 Tessellator ITEM 绘制读取。
             fp_cur_lm_uv[0] = s; fp_cur_lm_uv[1] = t;
             fp_cur_lm_valid = true;
-            // MathCode 2026-10-04【GUI 镜像】：unit1 disabled 窗口的 (240,240)
-            // 是 GUI 满亮信号 → 写独立镜像。世界光照（enabled 窗口）永远
-            // 不碰它——玩家模型 setLightmap(0,240) 不再污染 GUI 图标。
             if(s == 240.f && t == 240.f) {
-                fp_gui_lm_uv[0] = s; fp_gui_lm_uv[1] = t;
-                fp_gui_lm_valid = true;
-            }
-            // 一次性值（实体 DL 段用）：仍在 lightmap 启用窗口内取，且排除
-            // (240,240)——那是 GUI 满亮复位信号，不是世界实体光照（沿用
-            // a813652 的结论，避免影响实体昼夜亮度）。
-            if(fp_lightmap_enabled() && !(s == 240.f && t == 240.f)) {
+                if(ltw_lightmap_trace) {
+                    static int lm_world_fullbright_cnt = 0;
+                    if(lm_world_fullbright_cnt++ < 20)
+                        LTW_ERROR_PRINTF("[LMT] mc2f_world_fullbright s=%.3f t=%.3f", s, t);
+                }
+            } else {
                 fp_multi_lm_uv[0] = s; fp_multi_lm_uv[1] = t;
                 fp_multi_lm_valid = true;
                 if(ltw_lightmap_trace) {
@@ -263,16 +252,23 @@ void glMultiTexCoord2f(GLenum texture, GLfloat s, GLfloat t) {
                     if(lm_mc_cnt++ < 40 || (lm_mc_cnt & 1023) == 0)
                         LTW_ERROR_PRINTF("[LMT] mc2f s=%.3f t=%.3f", s, t);
                 }
-            } else if(ltw_lightmap_trace) {
+            }
+        } else if(valid_domain && s == 240.f && t == 240.f) {
+            if(!lightmap_enabled) {
+                fp_gui_lm_uv[0] = s; fp_gui_lm_uv[1] = t;
+                fp_gui_lm_valid = true;
+            }
+            if(ltw_lightmap_trace) {
                 static int lm_mc_gui_cnt = 0;
                 if(lm_mc_gui_cnt++ < 20)
-                    LTW_ERROR_PRINTF("[LMT] mc2f_gui s=%.3f t=%.3f", s, t);
+                    LTW_ERROR_PRINTF("[LMT] mc2f_fullbright s=%.3f t=%.3f en=%d",
+                                     s, t, lightmap_enabled ? 1 : 0);
             }
         } else if(ltw_lightmap_trace) {
             static int lm_mc_junk_cnt = 0;
             if(lm_mc_junk_cnt++ < 20)
                 LTW_ERROR_PRINTF("[LMT] mc2f_junk s=%.3f t=%.3f en=%d",
-                                 s, t, fp_lightmap_enabled() ? 1 : 0);
+                                 s, t, lightmap_enabled ? 1 : 0);
         }
     }
 }
