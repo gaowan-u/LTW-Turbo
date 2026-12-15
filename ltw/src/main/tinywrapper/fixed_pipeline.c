@@ -446,6 +446,7 @@ static GLint fp_client_vertex_size = 0;
 static GLenum fp_client_vertex_type = GL_FLOAT;
 static GLsizei fp_client_vertex_stride = 0;
 static const void* fp_client_vertex_ptr = NULL;
+static GLint fp_client_vertex_abo = 0;
 static GLint fp_client_texcoord_size = 0;
 static GLenum fp_client_texcoord_type = GL_FLOAT;
 static GLsizei fp_client_texcoord_stride = 0;
@@ -521,6 +522,8 @@ static bool fp_light_specular_valid[2] = {false, false};
 static GLfloat fp_light_model_ambient[3];
 static bool fp_light_model_ambient_valid = false;
 static bool fp_gui_item_shading_active = false;
+static unsigned fp_gui_item_trace_count = 0;
+static uint64_t fp_gui_item_trace_signatures[128];
 
 // 纹理状态
 // MathCode: GL_TEXTURE_2D 启用状态是每个纹理单元独立的（桌面语义）。
@@ -646,6 +649,163 @@ static bool fp_gui_standard_lighting(void) {
     }
 
     return fp_is_orthographic_projection();
+}
+
+static uint64_t fp_gui_trace_hash_bytes(uint64_t hash, const void* data, size_t size) {
+    const uint8_t* bytes = (const uint8_t*)data;
+    for(size_t index = 0; index < size; index++) {
+        hash = (hash ^ bytes[index]) * 1099511628211ull;
+    }
+    return hash;
+}
+
+static void fp_trace_gui_item(GLsizei count, bool orthographic, bool standard_lighting) {
+    if(!ltw_lightmap_trace || !orthographic || count <= 0 ||
+       fp_gui_item_trace_count >= 128) return;
+
+    ptrdiff_t normal_offset = (fp_client_normal_ptr && fp_client_vertex_ptr)
+                                  ? (intptr_t)fp_client_normal_ptr -
+                                        (intptr_t)fp_client_vertex_ptr
+                                  : -1;
+    ptrdiff_t uv_offset = (fp_client_texcoord_ptr && fp_client_vertex_ptr)
+                              ? (intptr_t)fp_client_texcoord_ptr -
+                                    (intptr_t)fp_client_vertex_ptr
+                              : -1;
+    const GLfloat* modelview = fp_matrix_stack[FP_MATRIX_MODELVIEW]
+                                               [fp_matrix_top[FP_MATRIX_MODELVIEW]];
+    uint64_t signature = 14695981039346656037ull;
+    signature = fp_gui_trace_hash_bytes(signature, &count, sizeof(count));
+    signature = fp_gui_trace_hash_bytes(signature, &fp_bound_texture, sizeof(fp_bound_texture));
+    signature = fp_gui_trace_hash_bytes(signature, &fp_client_vertex_abo,
+                                        sizeof(fp_client_vertex_abo));
+    signature = fp_gui_trace_hash_bytes(signature, &normal_offset, sizeof(normal_offset));
+    signature = fp_gui_trace_hash_bytes(signature, &uv_offset, sizeof(uv_offset));
+    signature = fp_gui_trace_hash_bytes(signature, modelview, 12 * sizeof(GLfloat));
+    if(fp_client_vertex_abo == 0 && fp_client_vertex_ptr && fp_client_vertex_stride > 0) {
+        signature = fp_gui_trace_hash_bytes(signature, fp_client_vertex_ptr,
+                                            (size_t)fp_client_vertex_stride);
+    }
+    for(unsigned index = 0; index < fp_gui_item_trace_count; index++) {
+        if(fp_gui_item_trace_signatures[index] == signature) return;
+    }
+
+    unsigned draw = ++fp_gui_item_trace_count;
+    fp_gui_item_trace_signatures[draw - 1] = signature;
+    GLfloat normal_matrix[9];
+    fp_normal_matrix(normal_matrix);
+    LTW_ERROR_PRINTF("[GUILIT] draw=%u count=%d enabled=%d standard=%d "
+                     "light=%d/%d,%d/%d cm=%d/%d lm=%.2f,%.2f "
+                     "L0=%.3f,%.3f,%.3f L1=%.3f,%.3f,%.3f "
+                     "Ldiff=%.2f,%.2f,%.2f;%.2f,%.2f,%.2f "
+                     "Lamb=%.2f,%.2f,%.2f;%.2f,%.2f,%.2f "
+                     "Lamp=%.2f,%.2f,%.2f "
+                     "MV=%.3f,%.3f,%.3f;%.3f,%.3f,%.3f;%.3f,%.3f,%.3f "
+                     "N=%.3f,%.3f,%.3f;%.3f,%.3f,%.3f;%.3f,%.3f,%.3f",
+                     draw, count, fp_gui_item_shading_active ? 1 : 0,
+                     standard_lighting ? 1 : 0,
+                     fp_light_enabled[0] ? 1 : 0, fp_light_position_valid[0] ? 1 : 0,
+                     fp_light_enabled[1] ? 1 : 0, fp_light_position_valid[1] ? 1 : 0,
+                     fp_color_material_enabled ? 1 : 0,
+                     fp_color_material_configured ? 1 : 0,
+                     fp_gui_lm_uv[0], fp_gui_lm_uv[1],
+                     fp_light_position[0][0], fp_light_position[0][1], fp_light_position[0][2],
+                     fp_light_position[1][0], fp_light_position[1][1], fp_light_position[1][2],
+                     fp_light_diffuse[0][0], fp_light_diffuse[0][1], fp_light_diffuse[0][2],
+                     fp_light_diffuse[1][0], fp_light_diffuse[1][1], fp_light_diffuse[1][2],
+                     fp_light_ambient[0][0], fp_light_ambient[0][1], fp_light_ambient[0][2],
+                     fp_light_ambient[1][0], fp_light_ambient[1][1], fp_light_ambient[1][2],
+                     fp_light_model_ambient[0], fp_light_model_ambient[1],
+                     fp_light_model_ambient[2],
+                     modelview[0], modelview[4], modelview[8],
+                     modelview[1], modelview[5], modelview[9],
+                     modelview[2], modelview[6], modelview[10],
+                     normal_matrix[0], normal_matrix[3], normal_matrix[6],
+                     normal_matrix[1], normal_matrix[4], normal_matrix[7],
+                     normal_matrix[2], normal_matrix[5], normal_matrix[8]);
+
+    if(fp_client_vertex_abo != 0 || !fp_client_vertex_ptr || count <= 0 ||
+       count > FP_MAX_VERTICES) {
+        LTW_ERROR_PRINTF("[GUIITEM] draw=%u vbo=%d normalOff=%ld uvOff=%ld "
+                         "tex0=%u tex1=%u texen0=%d texen1=%d",
+                         draw, fp_client_vertex_abo, (long)normal_offset, (long)uv_offset,
+                         fp_bound_texture, fp_bound_texture1,
+                         fp_texture_enabled[0] ? 1 : 0, fp_texture_enabled[1] ? 1 : 0);
+        return;
+    }
+
+    int8_t raw_normal[3] = {0, 0, 0};
+    GLfloat position[3] = {0.0f, 0.0f, 0.0f};
+    GLfloat uv[2] = {0.0f, 0.0f};
+    if(normal_offset >= 0 && normal_offset + 3 <= fp_client_vertex_stride)
+        memcpy(raw_normal, fp_client_normal_ptr, sizeof(raw_normal));
+    if(fp_client_vertex_type == GL_FLOAT && fp_client_vertex_size >= 3) {
+        memcpy(position, fp_client_vertex_ptr, sizeof(position));
+    }
+    if(uv_offset >= 0 && uv_offset + (ptrdiff_t)sizeof(uv) <= fp_client_vertex_stride &&
+       fp_client_texcoord_type == GL_FLOAT)
+        memcpy(uv, fp_client_texcoord_ptr, sizeof(uv));
+
+    GLfloat normal[3];
+    for(int row = 0; row < 3; row++) {
+        int value = raw_normal[row];
+        normal[row] = value < 0 ? (GLfloat)value / 128.0f : (GLfloat)value / 127.0f;
+    }
+    GLfloat eye_normal[3] = {
+        normal_matrix[0] * normal[0] + normal_matrix[3] * normal[1] + normal_matrix[6] * normal[2],
+        normal_matrix[1] * normal[0] + normal_matrix[4] * normal[1] + normal_matrix[7] * normal[2],
+        normal_matrix[2] * normal[0] + normal_matrix[5] * normal[1] + normal_matrix[8] * normal[2]
+    };
+    GLfloat normal_length = sqrtf(eye_normal[0] * eye_normal[0] +
+                                  eye_normal[1] * eye_normal[1] +
+                                  eye_normal[2] * eye_normal[2]);
+    if(normal_length > 1.0e-8f) {
+        for(int axis = 0; axis < 3; axis++) eye_normal[axis] /= normal_length;
+    }
+    GLfloat diffuse0 = eye_normal[0] * fp_light_position[0][0] +
+                       eye_normal[1] * fp_light_position[0][1] +
+                       eye_normal[2] * fp_light_position[0][2];
+    GLfloat diffuse1 = eye_normal[0] * fp_light_position[1][0] +
+                       eye_normal[1] * fp_light_position[1][1] +
+                       eye_normal[2] * fp_light_position[1][2];
+    LTW_ERROR_PRINTF("[GUIITEM] draw=%u pos=%.3f,%.3f,%.3f uv=%.5f,%.5f "
+                     "normal=%d,%d,%d eye=%.3f,%.3f,%.3f dot=%.3f,%.3f "
+                     "tex0=%u tex1=%u texen0=%d texen1=%d",
+                     draw, position[0], position[1], position[2], uv[0], uv[1],
+                     raw_normal[0], raw_normal[1], raw_normal[2],
+                     eye_normal[0], eye_normal[1], eye_normal[2], diffuse0, diffuse1,
+                     fp_bound_texture, fp_bound_texture1,
+                     fp_texture_enabled[0] ? 1 : 0, fp_texture_enabled[1] ? 1 : 0);
+
+    if(normal_offset < 0 || normal_offset + 3 > fp_client_vertex_stride) return;
+    for(GLsizei vertex = 0; vertex < count && vertex < 24; vertex += 4) {
+        const int8_t* raw = (const int8_t*)fp_client_vertex_ptr +
+                            (size_t)vertex * (size_t)fp_client_vertex_stride + normal_offset;
+        GLfloat normal[3];
+        for(int axis = 0; axis < 3; axis++) {
+            normal[axis] = raw[axis] < 0 ? (GLfloat)raw[axis] / 128.0f
+                                         : (GLfloat)raw[axis] / 127.0f;
+        }
+        GLfloat eye[3] = {
+            normal_matrix[0] * normal[0] + normal_matrix[3] * normal[1] +
+                normal_matrix[6] * normal[2],
+            normal_matrix[1] * normal[0] + normal_matrix[4] * normal[1] +
+                normal_matrix[7] * normal[2],
+            normal_matrix[2] * normal[0] + normal_matrix[5] * normal[1] +
+                normal_matrix[8] * normal[2]
+        };
+        GLfloat length = sqrtf(eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]);
+        if(length > 1.0e-8f)
+            for(int axis = 0; axis < 3; axis++) eye[axis] /= length;
+        GLfloat dot0 = eye[0] * fp_light_position[0][0] +
+                       eye[1] * fp_light_position[0][1] + eye[2] * fp_light_position[0][2];
+        GLfloat dot1 = eye[0] * fp_light_position[1][0] +
+                       eye[1] * fp_light_position[1][1] + eye[2] * fp_light_position[1][2];
+        LTW_ERROR_PRINTF("[GUIFACE] draw=%u vertex=%d n=%d,%d,%d eye=%.2f,%.2f,%.2f "
+                         "dot=%.2f,%.2f shade=%.2f",
+                         draw, vertex, raw[0], raw[1], raw[2], eye[0], eye[1], eye[2],
+                         dot0, dot1,
+                         fminf(0.4f + 0.6f * (fmaxf(dot0, 0.0f) + fmaxf(dot1, 0.0f)), 1.0f));
+    }
 }
 
 void fp_set_fixed_lighting_cap(GLenum cap, bool enabled) {
@@ -1377,6 +1537,7 @@ void fp_init(void) {
     fp_color_material_enabled = false;
     fp_color_material_configured = false;
     fp_gui_item_shading_active = false;
+    fp_gui_item_trace_count = 0;
     fp_blend_enabled = false;
     fp_blend_sfactor_rgb = GL_ONE;
     fp_blend_dfactor_rgb = GL_ZERO;
@@ -1589,7 +1750,6 @@ void fp_normal3fv(const GLfloat* v) { if(v) fp_normal3f(v[0], v[1], v[2]); }
 // 记录各数组设置时的 ARRAY_BUFFER 绑定状态：设置时未绑定 buffer（abo==0）
 // 说明 pointer 是客户端 CPU 指针（GLES 禁止，绘制时需拷贝到 VBO）；
 // 已绑定（abo!=0）说明 pointer 是 VBO 偏移（可直通）。
-static GLint fp_client_vertex_abo = 0;
 static GLint fp_client_texcoord_abo = 0;
 static GLint fp_client_color_abo = 0;
 
@@ -2468,7 +2628,10 @@ bool fp_prepare_client_arrays(GLsizei count) {
                        fp_client_vertex_abo == fp_client_color_abo &&
                        fp_client_vertex_abo == fp_client_texcoord_abo &&
                        fp_client_vertex_abo == fp_client_normal_abo);
-    fp_gui_item_shading_active = looks_item && fp_gui_standard_lighting();
+    bool orthographic = fp_is_orthographic_projection();
+    bool standard_lighting = fp_gui_standard_lighting();
+    fp_gui_item_shading_active = looks_item && standard_lighting;
+    if(looks_item) fp_trace_gui_item(count, orthographic, standard_lighting);
     es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
 
     // MathCode: [FMT] 验证探针——格式签名 + unit1 快照决策。
