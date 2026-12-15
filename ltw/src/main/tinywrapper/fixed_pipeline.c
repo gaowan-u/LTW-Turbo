@@ -2628,8 +2628,12 @@ bool fp_prepare_client_arrays(GLsizei count) {
                        fp_client_vertex_abo == fp_client_color_abo &&
                        fp_client_vertex_abo == fp_client_texcoord_abo &&
                        fp_client_vertex_abo == fp_client_normal_abo);
-    bool orthographic = fp_is_orthographic_projection();
-    bool standard_lighting = fp_gui_standard_lighting();
+    bool orthographic = false;
+    bool standard_lighting = false;
+    if(looks_item) {
+        orthographic = fp_is_orthographic_projection();
+        standard_lighting = fp_gui_standard_lighting();
+    }
     fp_gui_item_shading_active = looks_item && standard_lighting;
     if(looks_item) fp_trace_gui_item(count, orthographic, standard_lighting);
     es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
