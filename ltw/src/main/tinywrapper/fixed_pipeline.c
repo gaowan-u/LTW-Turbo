@@ -133,6 +133,7 @@ typedef struct {
     GLuint ebo;
     GLsizei draw_count;    // 合并后的三角形索引总数
     bool use_color;        // 合并 op 的 uUseColor（格式一致才允许合并）
+    bool gui_shading;      // 合并 op 是否走 GUI 物品光照（格式一致才允许合并）
     bool valid;            // 缓存已建立且属于当前 context
     bool attempted;        // 已尝试过合并（失败则回退旧路径，避免每帧重试）
     const void* ctx;       // 建立缓存的 context_t*
@@ -199,6 +200,7 @@ static GLuint dl_list_base_id = 0;
 static bool dl_replay_active = false;
 static bool dl_replay_dirty = true;      // 纹理等状态变化后，绘制前需重设 uniforms
 static bool dl_last_uuse_color = false;  // 上一次缓存绘制实际设置的 uUseColor
+static bool dl_last_gui_shading = false; // 上一次缓存绘制设置的 uGuiLighting
 static GLuint dl_current_vao = 0;        // MathCode: 批量回放期间当前绑定的 VAO，
                                          // 连续缓存 op 之间不再切回 fp_vao
 static bool dl_merge_enabled = true;     // MathCode: 实验性整表合并开关（LTW_DL_MERGE）
@@ -1152,9 +1154,12 @@ static void fp_flush_immediate(void) {
     es3_functions.glUseProgram(fp_program);
     if(current_context) current_context->program = fp_program;
     // 即时模式（GUI 文字/矩形）不带 unit1 坐标：禁用残留的 UV1 属性并
-    // 关闭 lightmap 采样（含实体常量分支），防止文字被 lightmap 调制
+    // 关闭 lightmap 采样（含实体常量分支），防止文字被 lightmap 调制。
+    // uGuiLighting 同样必须清零：DL 缓存绘制可能刚留下 GUI 物品光照，
+    // 否则紧随其后的文字/矩形会被逐面光照压暗。
     fp_client_uv1_active = false;
     fp_lightmap_const_active = false;
+    fp_gui_item_shading_active = false;
     fp_set_default_uniforms();
     {
         es3_functions.glEnableVertexAttribArray(FP_ATTR_POS);
@@ -2506,15 +2511,18 @@ static void fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
             es3_functions.glDisableVertexAttribArray(FP_ATTR_COLOR);
         }
         es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
+        // 法线布局：ITEM 28B（offset 24）或 OLDMODEL 24B（offset 20），
+        // 必须与顶点同 stride 交错；只在本笔确认为 GUI 物品光照时绑定。
         if(fp_gui_item_shading_active && fp_client_normal_enabled &&
            fp_client_normal_abo == 0 &&
            fp_client_normal_ptr && fp_client_vertex_ptr &&
-           fp_client_normal_type == GL_BYTE && fp_client_normal_stride == 28) {
+           fp_client_normal_type == GL_BYTE &&
+           fp_client_normal_stride == fp_client_vertex_stride) {
             ptrdiff_t normal_off = (intptr_t)fp_client_normal_ptr -
                                    (intptr_t)fp_client_vertex_ptr;
             size_t normal_stride = fp_client_normal_stride
                                        ? (size_t)fp_client_normal_stride : vsize;
-            if(normal_off == 24 && normal_stride <= vsize &&
+            if(normal_off >= 0 && normal_stride <= vsize &&
                (size_t)normal_off + 3 <= normal_stride) {
                 es3_functions.glEnableVertexAttribArray(FP_ATTR_NORMAL);
                 es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, GL_BYTE, GL_TRUE,
@@ -2628,14 +2636,29 @@ bool fp_prepare_client_arrays(GLsizei count) {
                        fp_client_vertex_abo == fp_client_color_abo &&
                        fp_client_vertex_abo == fp_client_texcoord_abo &&
                        fp_client_vertex_abo == fp_client_normal_abo);
+    // MathCode 2026-12-17 GUI 箱子亮度根因修复——OLDMODEL 实体模型
+    // （POSITION_TEX_NORMAL：pos 12B + uv@12 + normal@20，stride 24，
+    // 无顶点色）同样吃 enableGUIStandardItemLighting 的逐面光照。箱子等
+    // builtin/entity 物品由 TEISR 在 GUI 直接提交这种格式，旧代码只认
+    // ITEM 28B，normals 从未绑定 → 箱体/锁扣不受光（比原版亮 1.6 倍）。
+    bool looks_model = (normal_touched && fp_client_vertex_stride == 24 &&
+                        fp_client_vertex_enabled && fp_client_texcoord_enabled &&
+                        fp_client_vertex_size == 3 && fp_client_vertex_type == GL_FLOAT &&
+                        fp_client_texcoord_size == 2 &&
+                        fp_client_texcoord_type == GL_FLOAT && u0off == 12 &&
+                        normaloff == 20 && fp_client_normal_enabled &&
+                        fp_client_normal_type == GL_BYTE &&
+                        fp_client_normal_stride == 24 &&
+                        fp_client_vertex_abo == fp_client_texcoord_abo &&
+                        fp_client_vertex_abo == fp_client_normal_abo);
     bool orthographic = false;
     bool standard_lighting = false;
-    if(looks_item) {
+    if(looks_item || looks_model) {
         orthographic = fp_is_orthographic_projection();
         standard_lighting = fp_gui_standard_lighting();
     }
-    fp_gui_item_shading_active = looks_item && standard_lighting;
-    if(looks_item) fp_trace_gui_item(count, orthographic, standard_lighting);
+    fp_gui_item_shading_active = (looks_item || looks_model) && standard_lighting;
+    if(looks_item || looks_model) fp_trace_gui_item(count, orthographic, standard_lighting);
     es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
 
     // MathCode: [FMT] 验证探针——格式签名 + unit1 快照决策。
@@ -2643,10 +2666,13 @@ bool fp_prepare_client_arrays(GLsizei count) {
     // ITEM 无 index-1 UV（norm=1 且 u1set=0），BLOCK 有（norm=0 且 u1set=1）。
     // 修复后应看到：ITEM/实体绘制 u1set=0 → snap=0（不再污染快照）；
     // 真实方块绘制 u1set=1 → snap=1（快照正常更新）。
-    if(ltw_lightmap_trace && normal_touched && fp_client_vertex_stride == 28) {
-        // 只打 28B+法线的绘制（ITEM 或云），打印全部字段（无上限）。
+    if(ltw_lightmap_trace && normal_touched &&
+       (fp_client_vertex_stride == 28 ||
+        (fp_client_vertex_stride == 24 && normaloff == 20 && u0off == 12))) {
+        // 打 28B/24B+法线的绘制（ITEM/云/GUI 实体模型），打印全部字段。
         // 关键判别：ITEM = pos(12) col@12 uv@16 normal@24；
-        //        云 POSITION_TEX_COLOR_NORMAL = pos(12) uv@12 col@20 normal@24。
+        //        云 POSITION_TEX_COLOR_NORMAL = pos(12) uv@12 col@20 normal@24；
+        //        OLDMODEL（箱子等 GUI 实体）= pos(12) uv@12 normal@20，无顶点色。
         static int fmt_cnt = 0;
         if(fmt_cnt++ < 2000) {
             ptrdiff_t coloff = (intptr_t)fp_client_color_ptr - (intptr_t)fp_client_vertex_ptr;
@@ -2700,8 +2726,10 @@ bool fp_prepare_client_arrays(GLsizei count) {
         if(fp_gui_item_shading_active && fp_client_normal_enabled &&
            fp_client_normal_abo == fp_client_vertex_abo &&
            fp_client_normal_ptr && fp_client_normal_type == GL_BYTE &&
-           fp_client_normal_stride == 28 &&
-           (intptr_t)fp_client_normal_ptr == 24) {
+           fp_client_normal_stride == fp_client_vertex_stride &&
+           (intptr_t)fp_client_normal_ptr >= 0 &&
+           (size_t)(intptr_t)fp_client_normal_ptr + 3 <=
+               (size_t)fp_client_normal_stride) {
             es3_functions.glEnableVertexAttribArray(FP_ATTR_NORMAL);
             es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, GL_BYTE, GL_TRUE,
                                                 fp_client_normal_stride,
@@ -2768,9 +2796,10 @@ bool fp_prepare_client_arrays(GLsizei count) {
     //   云/其他    = POS(12) TEX@12 COL@20 NORMAL@24  → u0off(12) < coloff(20)
     // ITEM 特征：颜色元素在纹理元素之前（coloff < u0off）。
     bool use_gui_lightmap = fp_is_orthographic_projection() && fp_gui_lm_valid;
-    if(!fp_client_uv1_active && looks_item && fp_bound_texture1 != 0 &&
+    if(!fp_client_uv1_active && (looks_item || looks_model) && fp_bound_texture1 != 0 &&
        (use_gui_lightmap || fp_cur_lm_valid)) {
-        // GUI 图标和世界中的手持/掉落物都使用 ITEM 顶点格式。用投影类型区分：
+        // GUI 图标（ITEM）和世界中的手持/掉落物都使用 ITEM 顶点格式；
+        // GUI 箱子等 TEISR 模型用 24B OLDMODEL。用投影类型区分：
         // 正交投影的 GUI（包括没有单独发满亮坐标的 hotbar）使用独立满亮镜像；
         // 透视投影的世界物品使用有效的当前世界 lightmap，保持夜间变暗。
         if(use_gui_lightmap) {
@@ -3196,6 +3225,10 @@ static void fp_dl_play_client_draw(const fp_dl_client_snapshot_t* snap, GLenum m
     // 决定（录制时若设置了 unit1 指针则 lightmap 有效），结束后恢复进入值。
     bool save_touched = fp_client_texcoord1_touched;
     fp_client_texcoord1_touched = (snap->texcoord1_size > 0 && snap->texcoord1_off >= 0);
+    // ITEM/OLDMODEL 格式判别依赖 normal_touched：回放时由快照恢复该标记，
+    // 否则 GUI 箱子（无缓存时）永远得不到 uGuiLighting/法线绑定。
+    bool save_normal_touched = fp_client_normal_touched;
+    fp_client_normal_touched = snap->normal_enabled && snap->normal_off >= 0;
 
     // 应用录制快照
     if(snap->vertex_abo == 0) {
@@ -3277,6 +3310,7 @@ static void fp_dl_play_client_draw(const fp_dl_client_snapshot_t* snap, GLenum m
     fp_dl_restore_client_state(&save);
     fp_client_color_active = save_color_active;
     fp_client_texcoord1_touched = save_touched;
+    fp_client_normal_touched = save_normal_touched;
 }
 
 // ---- 显示列表批量回放：几何缓存与状态摊分 ----
@@ -3345,13 +3379,23 @@ static bool fp_begin_dl_replay(void) {
         fp_last_lightmap_uv_valid = true;
         fp_multi_lm_valid = false;  // 消费后失效，非实体段不得复用
     }
+    // MathCode 2026-12-17 GUI 箱子盖黑根因修复——正交投影（GUI）里的 DL
+    // 物品/实体恒为满亮。此处快照是上一笔世界实体留下的 (0,240)（夜间
+    // lightmap 暗角 ≈0.17），箱子第一段（盖）会在 GUI 里被它压暗，而后续
+    // 段（锁扣/箱体）因 unit1 disabled 又满亮 → 同一图标一半黑一半过亮。
+    // 原版 GUI 物品从不采样世界光照；直接禁用常量 lightmap 并丢弃跨段值。
+    if(fp_is_orthographic_projection()) {
+        fp_lightmap_const_active = false;
+        fp_multi_lm_valid = false;
+    }
     // MathCode: 生物黑闪诊断——实体 DL 回放的常量 lightmap 快照值
     if(ltw_lightmap_trace) {
-        LTW_ERROR_PRINTF("[LMT] dlent const=%d uv=[%.3f %.3f] valid=%d tex1=%u en=%d",
+        LTW_ERROR_PRINTF("[LMT] dlent const=%d uv=[%.3f %.3f] valid=%d tex1=%u en=%d gui=%d",
                          fp_lightmap_const_active ? 1 : 0,
                          fp_last_lightmap_uv_snap[0], fp_last_lightmap_uv_snap[1],
                          fp_last_lightmap_uv_valid ? 1 : 0,
-                         fp_bound_texture1, fp_lightmap_enabled() ? 1 : 0);
+                         fp_bound_texture1, fp_lightmap_enabled() ? 1 : 0,
+                         fp_is_orthographic_projection() ? 1 : 0);
     }
 
     es3_functions.glUseProgram(fp_program);
@@ -3360,6 +3404,8 @@ static bool fp_begin_dl_replay(void) {
     dl_current_vao = fp_vao;
     dl_replay_dirty = true;
     dl_last_uuse_color = !fp_client_color_active; // 强制首次缓存绘制重设 uUseColor
+    fp_gui_item_shading_active = false;
+    dl_last_gui_shading = false;
     return true;
 }
 
@@ -3392,6 +3438,10 @@ static void fp_end_dl_replay(void) {
     // uselightmap 落到 const 分支（2）→ GUI 整体被 lightmap 调制变灰。
     // 实体段内（begin..end 之间）的 fallback/缓存绘制仍正常使用 const。
     fp_lightmap_const_active = false;
+    // 缓存绘制直接读 fp_gui_item_shading_active 设 uniform；段结束清零，
+    // 防止 GUI 物品光照泄漏到段外的即时模式/普通矩形。
+    fp_gui_item_shading_active = false;
+    dl_last_gui_shading = false;
 }
 
 // 为 CLIENT_DRAW op 建立回放缓存（仅 CPU 快照路径）。录制后的顶点/索引
@@ -3450,6 +3500,18 @@ static bool fp_dl_build_client_cache(dl_op_entry_t* op, const dl_client_draw_pay
                                             (const void*)(intptr_t)snap->color_off);
     } else {
         es3_functions.glDisableVertexAttribArray(FP_ATTR_COLOR);
+    }
+    // GUI 物品光照：缓存 VAO 也必须带法线（旧代码只绑 POS/UV/COLOR，
+    // 箱子等 OLDMODEL/DL 回放笔 uGuiLighting 开着却没有 vNormal）。
+    if(snap->normal_enabled && snap->normal_type == GL_BYTE &&
+       snap->normal_off >= 0 && snap->normal_stride == snap->vertex_stride &&
+       (size_t)snap->normal_off + 3 <= vsize) {
+        es3_functions.glEnableVertexAttribArray(FP_ATTR_NORMAL);
+        es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, GL_BYTE, GL_TRUE,
+                                            snap->vertex_stride,
+                                            (const void*)(intptr_t)snap->normal_off);
+    } else {
+        es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
     }
 
     if(p->indexed) {
@@ -3545,6 +3607,27 @@ fail:
     return true;
 }
 
+// 快照是否为带法线的 GUI 物品模型（ITEM 28B 或 OLDMODEL 24B）。
+// 只判格式；光照状态（正交投影 + GUI 光照参数）由调用方另行确认。
+static bool fp_dl_gui_shaded_snapshot(const fp_dl_client_snapshot_t* s) {
+    if(!s) return false;
+    size_t tsize = fp_type_bytes(s->vertex_type);
+    size_t vsize = s->vertex_stride ? (size_t)s->vertex_stride
+                                    : (size_t)s->vertex_size * tsize;
+    if(vsize == 0 || !s->vertex_enabled || !s->texcoord_enabled ||
+       !s->normal_enabled || s->normal_type != GL_BYTE ||
+       s->vertex_size != 3 || s->vertex_type != GL_FLOAT ||
+       s->texcoord_size != 2 || s->texcoord_type != GL_FLOAT ||
+       s->normal_stride != s->vertex_stride || s->normal_off < 0 ||
+       (size_t)s->normal_off + 3 > vsize) return false;
+    bool item = s->vertex_stride == 28 && s->texcoord_off == 16 &&
+                s->normal_off == 24 && s->color_enabled && s->color_size == 4 &&
+                s->color_type == GL_UNSIGNED_BYTE && s->color_off == 12;
+    bool model = s->vertex_stride == 24 && s->texcoord_off == 12 &&
+                 s->normal_off == 20;
+    return item || model;
+}
+
 // 批量回放 CLIENT_DRAW op：命中缓存时只 bind VAO + draw；首次回放建立缓存；
 // 无法缓存（VBO 直通 / OOM）时挂起批量状态，走既有完整绑定路径。
 // data/idx 为执行端已做越界校验的数据指针，回退路径直接复用。
@@ -3574,10 +3657,23 @@ static void fp_dl_play_client_cached(dl_op_entry_t* op, const dl_client_draw_pay
                                          : (size_t)p->snap.vertex_size * tsize;
     bool use_color = p->snap.color_enabled && p->snap.color_size > 0 && p->snap.color_off >= 0 &&
                      vsize != 0 && (size_t)p->snap.color_off < vsize;
-    if(dl_replay_dirty || use_color != dl_last_uuse_color) {
+    // GUI 物品光照：缓存 VAO 已绑定法线，这里按当前投影/光照状态决定
+    // uGuiLighting；状态变化必须重设 uniforms（否则沿用上一笔的开关）。
+    bool gui_shading = fp_dl_gui_shaded_snapshot(&p->snap) && fp_gui_standard_lighting();
+    if(ltw_lightmap_trace && gui_shading) {
+        static int gui_dl_trace_cnt = 0;
+        if(gui_dl_trace_cnt++ < 40)
+            LTW_ERROR_PRINTF("[GUILIT] dl count=%d stride=%d noff=%ld u0off=%ld",
+                             p->count, p->snap.vertex_stride,
+                             (long)p->snap.normal_off, (long)p->snap.texcoord_off);
+    }
+    if(dl_replay_dirty || use_color != dl_last_uuse_color ||
+       gui_shading != dl_last_gui_shading) {
         fp_client_color_active = use_color;
+        fp_gui_item_shading_active = gui_shading;
         fp_set_default_uniforms();
         dl_last_uuse_color = use_color;
+        dl_last_gui_shading = gui_shading;
         dl_replay_dirty = false;
     }
 
@@ -3612,6 +3708,8 @@ static bool fp_dl_merge_op_cacheable(const dl_op_entry_t* op, const dl_client_dr
     // 否则合并后的 attribute 偏移全部错位（生物贴图错乱）。
     if(p->snap.texcoord_stride != 0 && p->snap.texcoord_stride != p->snap.vertex_stride) return false;
     if(p->snap.color_stride != 0 && p->snap.color_stride != p->snap.vertex_stride) return false;
+    if(p->snap.normal_abo != 0) return false;
+    if(p->snap.normal_stride != 0 && p->snap.normal_stride != p->snap.vertex_stride) return false;
     if(p->indexed) {
         if(p->indices_len == 0 || (size_t)p->indices_off + (size_t)p->indices_len > (size_t)op->size) return false;
         if(p->itype != GL_UNSIGNED_BYTE && p->itype != GL_UNSIGNED_SHORT && p->itype != GL_UNSIGNED_INT) return false;
@@ -3792,6 +3890,17 @@ static bool fp_dl_build_merged_cache(fp_dl_list_t* l) {
     } else {
         es3_functions.glDisableVertexAttribArray(FP_ATTR_COLOR);
     }
+    // 合并缓存同样要带法线（GUI 物品光照；格式一致已由兼容性检查保证）。
+    if(first_snap->normal_enabled && first_snap->normal_type == GL_BYTE &&
+       first_snap->normal_off >= 0 && first_snap->normal_stride == first_snap->vertex_stride &&
+       (size_t)first_snap->normal_off + 3 <= vsize) {
+        es3_functions.glEnableVertexAttribArray(FP_ATTR_NORMAL);
+        es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, GL_BYTE, GL_TRUE,
+                                            first_snap->vertex_stride,
+                                            (const void*)(intptr_t)first_snap->normal_off);
+    } else {
+        es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
+    }
 
     es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
     es3_functions.glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(total_indices * sizeof(uint32_t)),
@@ -3808,6 +3917,7 @@ static bool fp_dl_build_merged_cache(fp_dl_list_t* l) {
     l->merge.ebo = ebo;
     l->merge.draw_count = (GLsizei)total_indices;
     l->merge.use_color = fp_dl_merge_use_color(first_snap, vsize);
+    l->merge.gui_shading = fp_dl_gui_shaded_snapshot(first_snap);
     l->merge.valid = true;
     l->merge.ctx = current_context;
     return true;
@@ -3833,10 +3943,14 @@ static bool fp_dl_try_play_merged(fp_dl_list_t* l) {
     if(l->merge.draw_count <= 0 || !l->merge.vao || !l->merge.ebo) return false;
 
     fp_client_color_active = l->merge.use_color;
-    if(dl_replay_dirty || l->merge.use_color != dl_last_uuse_color) {
+    bool gui_shading = l->merge.gui_shading && fp_gui_standard_lighting();
+    if(dl_replay_dirty || l->merge.use_color != dl_last_uuse_color ||
+       gui_shading != dl_last_gui_shading) {
+        fp_gui_item_shading_active = gui_shading;
         fp_set_default_uniforms();
         dl_replay_dirty = false;
         dl_last_uuse_color = l->merge.use_color;
+        dl_last_gui_shading = gui_shading;
     }
 
     // 每次绘制前强制绑定自己的 VAO + EBO（不信任可能过期的跟踪值），
