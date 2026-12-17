@@ -618,10 +618,6 @@ static void fp_normal_matrix(GLfloat out[9]) {
 static GLint fp_last_guilighting = -1;
 static bool fp_color_material_enabled = false;
 static bool fp_color_material_configured = false;
-static const GLfloat fp_gui_light_expected[2][3] = {
-    {-0.23791f, -0.63443f,  0.73545f},
-    { 0.02867f, -0.92737f, -0.37303f}
-};
 
 static bool fp_is_orthographic_projection(void) {
     const GLfloat* projection = fp_matrix_stack[FP_MATRIX_PROJECTION]
@@ -639,11 +635,14 @@ static bool fp_gui_standard_lighting(void) {
        !fp_light_specular_valid[0] || !fp_light_specular_valid[1] ||
        !fp_light_model_ambient_valid) return false;
 
+    // 光照方向由 glLight(GL_POSITION) 调用时的 MODELVIEW 决定，不能写死成
+    // enableGUIStandardItemLighting 的 -30°/165° 结果：GuiInventory 的玩家
+    // 模型用 enableStandardItemLighting() 且外层还有 135°/180°/scale 变换，
+    // 截获到的方向不同，但同样需要逐面漫反射（否则比原版亮 ~1.7 倍）。
     for(int channel = 0; channel < 3; channel++) {
         if(fabsf(fp_light_model_ambient[channel] - 0.4f) > 0.01f) return false;
         for(int light = 0; light < 2; light++) {
-            if(fabsf(fp_light_position[light][channel] -
-                     fp_gui_light_expected[light][channel]) > 0.02f ||
+            if(!fp_light_position_valid[light] ||
                fabsf(fp_light_diffuse[light][channel] - 0.6f) > 0.01f ||
                fabsf(fp_light_ambient[light][channel]) > 0.01f ||
                fabsf(fp_light_specular[light][channel]) > 0.01f) return false;
@@ -2531,11 +2530,13 @@ static void fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
             }
         }
         // unit1（光照贴图）坐标 attribute：偏移 = 指针差（交错缓冲内）。
-        // MathCode: 白天云闪根治——CPU 拷贝路径（云/闪电/天气层 quad）的
-        // unit1 指针是陈旧残留，偶尔落进当前缓冲范围被启用、偶尔越界被
-        // 拒绝，两种状态颜色不同=云高频闪（lg30：870 拒/117 启交替）。
-        // 桌面语义云是 fullbright（禁 lightmap），CPU 路径绘制一律不启用
-        // unit1；需要 lightmap 的方块渲染走 VBO 直通路径，不受影响。
+        // 只有本次绘制 MC 真实调用过 glTexCoordPointer(unit1)（uv1_touched）
+        // 且指针为 CPU 地址、落在上传的交错数据内才启用。旧代码因云/天气
+        // quad 的残留指针污染而把 CPU 路径 unit1 一律禁用，导致同样走 CPU
+        // 路径的粒子（PARTICLE_POSITION_TEX_COLOR_LMAP，stride 28，UV1@24）
+        // 丢失顶点 lightmap → 夜间破坏方块粒子全亮像曝光。touched 门控已经
+        // 能拦住无 lightmap 格式的残留指针（云 tch=0），真实 BLOCK/粒子
+        // 格式则拿到逐顶点光照。
         // 快照逻辑保留（mc2f 优先，chunk 首顶点快照兜底）。
         // MathCode: CPU 路径的 UV1 快照只信 unit1 指针同为 CPU 地址
         // （abo==0）的情况，VBO 偏移残留不解引用（F5 崩溃防御）。
@@ -2573,6 +2574,27 @@ static void fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
         }
         es3_functions.glDisableVertexAttribArray(FP_ATTR_UV1);
         fp_client_uv1_active = false;
+        if(uv1_touched && fp_client_texcoord1_ptr &&
+           (fp_client_texcoord1_type == GL_SHORT ||
+            fp_client_texcoord1_type == GL_UNSIGNED_SHORT) &&
+           fp_client_texcoord1_size >= 2 &&
+           fp_client_texcoord1_abo == 0 &&
+           (fp_client_texcoord1_stride == 0 ||
+            fp_client_texcoord1_stride == fp_client_vertex_stride)) {
+            ptrdiff_t uv1off = (intptr_t)fp_client_texcoord1_ptr -
+                               (intptr_t)fp_client_vertex_ptr;
+            size_t uv1bytes = (size_t)fp_client_texcoord1_size * sizeof(uint16_t);
+            if(uv1off >= 0 && (size_t)uv1off + uv1bytes <= vsize) {
+                GLsizei uv1stride = fp_client_vertex_stride
+                                        ? fp_client_vertex_stride : (GLsizei)vsize;
+                es3_functions.glEnableVertexAttribArray(FP_ATTR_UV1);
+                es3_functions.glVertexAttribPointer(FP_ATTR_UV1,
+                                                    fp_client_texcoord1_size,
+                                                    fp_client_texcoord1_type, GL_FALSE,
+                                                    uv1stride, (const void*)(intptr_t)uv1off);
+                fp_client_uv1_active = true;
+            }
+        }
     }
 
     glBindBuffer(GL_ARRAY_BUFFER, (GLuint)old_abo);
