@@ -211,6 +211,10 @@ static GLint dl_saved_eab = 0;
 static GLint dl_saved_active_tex = GL_TEXTURE0;
 static GLint dl_saved_bound_tex = 0;
 static bool dl_saved_texture_valid = false;
+// MathCode 2026-12-18：显示列表回放会按列表内录制值改写 unit0 纹理开/关，
+// 回放结束必须恢复，否则该状态泄漏到普通绘制（水/手变白根因候选）。
+static bool dl_saved_texture_enabled = true;
+static bool dl_saved_single_channel = false;
 
 static void dl_execute_list(GLuint list);
 static void fp_dl_reset_caches(void);
@@ -2060,6 +2064,18 @@ static void fp_refresh_bound_texture(void) {
     fp_active_texture = (GLenum)old_active;
 }
 
+// 只读探针：查询 unit0 真实绑定，不修改 fp_bound_texture 跟踪值。
+// 用于对照“CPU 跟踪 vs 驱动真值”，定位纹理绑定/启停失同步。
+static GLuint fp_peek_unit0_binding(void) {
+    GLint old_active = 0;
+    GLint tex = 0;
+    es3_functions.glGetIntegerv(GL_ACTIVE_TEXTURE, &old_active);
+    if(old_active != GL_TEXTURE0) es3_functions.glActiveTexture(GL_TEXTURE0);
+    es3_functions.glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+    if(old_active != GL_TEXTURE0) es3_functions.glActiveTexture((GLenum)old_active);
+    return (GLuint)tex;
+}
+
 // glBindTexture(GL_TEXTURE_2D) 且活动单元为 unit0 时由包装器直接通知：
 // 各单元的绑定用 CPU 维护，免去每次绑定的驱动查询（单通道判断走本地缓存）
 void fp_notify_texture_bind_tex(GLuint texture) {
@@ -2905,6 +2921,16 @@ bool fp_prepare_client_arrays(GLsizei count) {
     }
     // attribute 启用情况影响 uUseColor，这里重设 uniforms（bind 先于 prepare）
     fp_set_default_uniforms();
+    // MathCode 2026-12-18 [LMT] 纹理绑定真值探针：大绘制（区块/水/实体段）
+    // 记录 CPU 跟踪 vs 驱动真值，定位 uUseTex 被误判为 0 的白水问题。
+    if(ltw_lightmap_trace && count >= 512) {
+        GLuint real0 = fp_peek_unit0_binding();
+        LTW_ERROR_PRINTF("[LMT] d cnt=%d en0=%d tex0=%u real0=%u act=0x%x use=%d single=%d dl=%d",
+                         (int)count, fp_texture_enabled[0] ? 1 : 0,
+                         fp_bound_texture, real0, (unsigned)fp_active_texture,
+                         fp_last_usetex, fp_bound_single_channel ? 1 : 0,
+                         dl_replay_active ? 1 : 0);
+    }
     return true;
 }
 
@@ -3374,6 +3400,8 @@ static bool fp_begin_dl_replay(void) {
     dl_saved_active_tex = (GLint)fp_active_texture;
     dl_saved_bound_tex = (GLint)fp_bound_texture;
     dl_saved_texture_valid = (fp_bound_texture != 0);
+    dl_saved_texture_enabled = fp_texture_enabled[0];
+    dl_saved_single_channel = fp_bound_single_channel;
     // 实体显示列表段无 per-vertex unit1 坐标（桌面固定管线同样如此）：
     // 用最近一次方块渲染的首顶点 lightmap UV 做常量采样，实体整体亮度
     // 随场景昼夜变化（生物/玩家/掉落物模型；受伤红闪走 uLightTint 模拟，
@@ -3433,11 +3461,15 @@ static bool fp_begin_dl_replay(void) {
 
 // 退出批量回放：一次性恢复应用状态（纹理 / VAO / EAB / ABO / program）。
 static void fp_end_dl_replay(void) {
-    if(dl_saved_texture_valid) {
-        es3_functions.glActiveTexture(GL_TEXTURE0);
-        es3_functions.glBindTexture(GL_TEXTURE_2D, (GLuint)dl_saved_bound_tex);
-        fp_bound_texture = (GLuint)dl_saved_bound_tex; // unit0 绑定已还原，同步跟踪
-    }
+    // 无论录制前是否绑定了纹理都必须还原：录制前为 0 时若跳过恢复，
+    // 列表最后一次绑定会留在 unit0，而 fp_bound_texture 仍记 0/旧值，
+    // 后续固定管线绘制判定 uUseTex=0 → 水/手整片纯白。
+    es3_functions.glActiveTexture(GL_TEXTURE0);
+    es3_functions.glBindTexture(GL_TEXTURE_2D, (GLuint)dl_saved_bound_tex);
+    fp_bound_texture = (GLuint)dl_saved_bound_tex; // unit0 绑定已还原，同步跟踪
+    fp_bound_texture_valid = true;
+    fp_bound_single_channel = dl_saved_single_channel;
+    fp_texture_enabled[0] = dl_saved_texture_enabled;
     es3_functions.glActiveTexture((GLenum)dl_saved_active_tex);
     // 同步内部活动单元跟踪，避免后续 glBindTexture 的刷新判断用旧值
     fp_active_texture = (GLenum)dl_saved_active_tex;
