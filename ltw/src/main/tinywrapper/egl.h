@@ -85,10 +85,13 @@ typedef struct mempool mempool_t;
 typedef struct {
     GLenum shader_type;
     GLchar* source;
+    bool compat;   // 源码使用 GLSL 1.20 固定管线内建（gl_Vertex 等），已重写
 } shader_info_t;
 
 typedef struct {
     GLuint frag_shader;
+    GLuint vert_shader;
+    bool compat;   // 程序由兼容着色器链接，绘制前需喂固定管线 attribute/uniform
     GLchar* colorbindings[MAX_DRAWBUFFERS];
 } program_info_t;
 

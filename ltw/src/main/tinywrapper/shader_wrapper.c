@@ -26,6 +26,15 @@
 #include "proc.h"
 #include "debug.h"
 #include "mempool.h"
+#include "fixed_pipeline.h"
+
+// GLES3 头文件不含固定管线矩阵枚举
+#ifndef GL_MODELVIEW_MATRIX
+#define GL_MODELVIEW_MATRIX 0x0BA6
+#endif
+#ifndef GL_PROJECTION_MATRIX
+#define GL_PROJECTION_MATRIX 0x0BA7
+#endif
 
 #define SHADER_CACHE_SIZE 256
 #define SHADER_CACHE_STATS 1
@@ -282,6 +291,220 @@ static GLchar* rewrite_frag_outputs(const GLchar* src) {
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// GLSL 1.20 固定管线内建兼容层
+//
+// 1.12 时代的 mod（如 Dynamic Surroundings 4.x）仍写 #version 120 着色器，
+// 直接使用 gl_ModelViewProjectionMatrix / gl_Vertex / gl_Color /
+// gl_MultiTexCoord* / gl_Fog / gl_FogFragCoord。Mesa 优化器在降级到
+// GLSL ES 时会把它们当成“目标语言固有变量”跳过声明，驱动侧于是报
+// “Undeclared variable”。这里在进入优化器前把内建标识符宏替换为 ltw_*
+// 名称，并显式声明为普通 attribute/uniform/varying；绘制时由
+// fixed_pipeline 用其矩阵栈与客户端数组填值（见 fp_try_compat_program_draw）。
+// ---------------------------------------------------------------------------
+static bool src_has_ident(const char* src, const char* name) {
+    size_t n = strlen(name);
+    const char* p = src;
+    while ((p = strstr(p, name)) != NULL) {
+        bool left_ok = (p == src) || !is_ident_char(p[-1]);
+        bool right_ok = !is_ident_char(p[n]);
+        if (left_ok && right_ok) return true;
+        p += n;
+    }
+    return false;
+}
+
+static bool src_is_legacy_120(const char* src) {
+    const char* p = src;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (strncmp(p, "#version", 8) != 0) return false;
+    p += 8;
+    while (*p == ' ' || *p == '\t') p++;
+    int v = 0;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+    return v > 0 && v <= 120;
+}
+
+static const char* COMPAT_DEFINES =
+    "#define gl_Vertex ltw_Vertex\n"
+    "#define gl_Color ltw_Color\n"
+    "#define gl_MultiTexCoord0 ltw_MultiTexCoord0\n"
+    "#define gl_MultiTexCoord1 ltw_MultiTexCoord1\n"
+    "#define gl_ModelViewMatrix ltw_ModelViewMatrix\n"
+    "#define gl_ProjectionMatrix ltw_ProjectionMatrix\n"
+    "#define gl_ModelViewProjectionMatrix ltw_ModelViewProjectionMatrix\n"
+    "#define gl_ProjectionMatrixInverse ltw_ProjectionMatrixInverse\n"
+    "#define gl_FogFragCoord ltw_FogFragCoord\n"
+    "#define gl_Fog ltw_Fog\n";
+
+static const char* COMPAT_FOG_STRUCT =
+    "struct ltw_FogParameters { vec4 color; float density; float start; float end; float scale; int mode; };\n"
+    "uniform ltw_FogParameters ltw_Fog;\n";
+
+static const char* COMPAT_DECL_VERTEX =
+    "attribute vec4 ltw_Vertex;\n"
+    "attribute vec4 ltw_Color;\n"
+    "attribute vec4 ltw_MultiTexCoord0;\n"
+    "attribute vec4 ltw_MultiTexCoord1;\n"
+    "uniform mat4 ltw_ModelViewMatrix;\n"
+    "uniform mat4 ltw_ProjectionMatrix;\n"
+    "uniform mat4 ltw_ModelViewProjectionMatrix;\n"
+    "uniform mat4 ltw_ProjectionMatrixInverse;\n"
+    "varying float ltw_FogFragCoord;\n";
+
+static const char* COMPAT_DECL_FRAGMENT =
+    "uniform mat4 ltw_ModelViewMatrix;\n"
+    "uniform mat4 ltw_ProjectionMatrix;\n"
+    "uniform mat4 ltw_ModelViewProjectionMatrix;\n"
+    "uniform mat4 ltw_ProjectionMatrixInverse;\n"
+    "varying float ltw_FogFragCoord;\n";
+
+// 返回重写后的新源码（调用方接管释放）；不需要重写时返回 NULL。
+static GLchar* rewrite_compat_builtins(const GLchar* src, GLenum shader_type) {
+    if (!src || !src_is_legacy_120(src)) return NULL;
+    bool used = src_has_ident(src, "gl_Vertex") ||
+                src_has_ident(src, "gl_Color") ||
+                src_has_ident(src, "gl_MultiTexCoord0") ||
+                src_has_ident(src, "gl_MultiTexCoord1") ||
+                src_has_ident(src, "gl_ModelViewMatrix") ||
+                src_has_ident(src, "gl_ProjectionMatrix") ||
+                src_has_ident(src, "gl_ModelViewProjectionMatrix") ||
+                src_has_ident(src, "gl_ProjectionMatrixInverse") ||
+                src_has_ident(src, "gl_FogFragCoord") ||
+                src_has_ident(src, "gl_Fog");
+    if (!used) return NULL;
+
+    int insert = find_insert_point(src);
+    if (insert < 0) insert = 0;
+
+    const char* stage_decl = (shader_type == GL_VERTEX_SHADER)
+                                 ? COMPAT_DECL_VERTEX
+                                 : (shader_type == GL_FRAGMENT_SHADER ? COMPAT_DECL_FRAGMENT : "");
+    size_t prefix_len = (size_t)insert;
+    size_t add_len = strlen(COMPAT_DEFINES) + strlen(stage_decl) + strlen(COMPAT_FOG_STRUCT);
+    size_t src_len = strlen(src);
+    GLchar* out = malloc(src_len + add_len + 1);
+    if (!out) return NULL;
+
+    size_t o = 0;
+    memcpy(out + o, src, prefix_len);
+    o += prefix_len;
+    memcpy(out + o, COMPAT_DEFINES, strlen(COMPAT_DEFINES));
+    o += strlen(COMPAT_DEFINES);
+    memcpy(out + o, stage_decl, strlen(stage_decl));
+    o += strlen(stage_decl);
+    memcpy(out + o, COMPAT_FOG_STRUCT, strlen(COMPAT_FOG_STRUCT));
+    o += strlen(COMPAT_FOG_STRUCT);
+    memcpy(out + o, src + prefix_len, src_len - prefix_len);
+    o += src_len - prefix_len;
+    out[o] = 0;
+    return out;
+}
+
+// 供 fixed_pipeline.c 查询：该 program 是否由兼容着色器链接。
+bool ltws_program_is_compat(GLuint program) {
+    if (!current_context) return false;
+    program_info_t* info = unordered_map_get(current_context->program_map, (void*)program);
+    return info != NULL && info->compat;
+}
+
+// 矩阵（列主序）乘法：out = a * b
+static void ltws_mat4_mul(float* out, const float* a, const float* b) {
+    for (int c = 0; c < 4; c++) {
+        for (int r = 0; r < 4; r++) {
+            out[c * 4 + r] = a[0 * 4 + r] * b[c * 4 + 0] +
+                             a[1 * 4 + r] * b[c * 4 + 1] +
+                             a[2 * 4 + r] * b[c * 4 + 2] +
+                             a[3 * 4 + r] * b[c * 4 + 3];
+        }
+    }
+}
+
+// 4x4 逆矩阵（伴随矩阵法），失败返回 false。
+static bool ltws_mat4_inverse(float* out, const float* m) {
+    float inv[16];
+    inv[0]  =  m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+    inv[4]  = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+    inv[8]  =  m[4]*m[9]*m[15]  - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+    inv[12] = -m[4]*m[9]*m[14]  + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+    inv[1]  = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+    inv[5]  =  m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+    inv[9]  = -m[0]*m[9]*m[15]  + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+    inv[13] =  m[0]*m[9]*m[14]  - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+    inv[2]  =  m[1]*m[6]*m[15]  - m[1]*m[7]*m[14]  - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7]  - m[13]*m[3]*m[6];
+    inv[6]  = -m[0]*m[6]*m[15]  + m[0]*m[7]*m[14]  + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7]  + m[12]*m[3]*m[6];
+    inv[10] =  m[0]*m[5]*m[15]  - m[0]*m[7]*m[13]  - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7]  - m[12]*m[3]*m[5];
+    inv[14] = -m[0]*m[5]*m[14]  + m[0]*m[6]*m[13]  + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6]  + m[12]*m[2]*m[5];
+    inv[3]  = -m[1]*m[6]*m[11]  + m[1]*m[7]*m[10]  + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7]   + m[9]*m[3]*m[6];
+    inv[7]  =  m[0]*m[6]*m[11]  - m[0]*m[7]*m[10]  - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7]   - m[8]*m[3]*m[6];
+    inv[11] = -m[0]*m[5]*m[11]  + m[0]*m[7]*m[9]   + m[4]*m[1]*m[11] - m[4]*m[3]*m[9]  - m[8]*m[1]*m[7]   + m[8]*m[3]*m[5];
+    inv[15] =  m[0]*m[5]*m[10]  - m[0]*m[6]*m[9]   - m[4]*m[1]*m[10] + m[4]*m[2]*m[9]  + m[8]*m[1]*m[6]   - m[8]*m[2]*m[5];
+    float det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+    if (det > -1e-9f && det < 1e-9f) return false;
+    float inv_det = 1.0f / det;
+    for (int i = 0; i < 16; i++) out[i] = inv[i] * inv_det;
+    return true;
+}
+
+typedef struct {
+    GLuint program;
+    GLint mvp, mv, proj, projinv;
+    GLint fog_color, fog_density, fog_start, fog_end, fog_scale, fog_mode;
+} ltws_compat_uniform_cache_t;
+
+static ltws_compat_uniform_cache_t ltws_compat_cache[32];
+static int ltws_compat_cache_count = 0;
+
+static ltws_compat_uniform_cache_t* ltws_compat_cache_get(GLuint program) {
+    for (int i = 0; i < ltws_compat_cache_count; i++) {
+        if (ltws_compat_cache[i].program == program) return &ltws_compat_cache[i];
+    }
+    if (ltws_compat_cache_count >= 32) return &ltws_compat_cache[0]; // 程序数量极少，兜底
+    ltws_compat_uniform_cache_t* e = &ltws_compat_cache[ltws_compat_cache_count++];
+    memset(e, 0, sizeof(*e));
+    e->program = program;
+    e->mvp      = es3_functions.glGetUniformLocation(program, "ltw_ModelViewProjectionMatrix");
+    e->mv       = es3_functions.glGetUniformLocation(program, "ltw_ModelViewMatrix");
+    e->proj     = es3_functions.glGetUniformLocation(program, "ltw_ProjectionMatrix");
+    e->projinv  = es3_functions.glGetUniformLocation(program, "ltw_ProjectionMatrixInverse");
+    e->fog_color   = es3_functions.glGetUniformLocation(program, "ltw_Fog.color");
+    e->fog_density = es3_functions.glGetUniformLocation(program, "ltw_Fog.density");
+    e->fog_start   = es3_functions.glGetUniformLocation(program, "ltw_Fog.start");
+    e->fog_end     = es3_functions.glGetUniformLocation(program, "ltw_Fog.end");
+    e->fog_scale   = es3_functions.glGetUniformLocation(program, "ltw_Fog.scale");
+    e->fog_mode    = es3_functions.glGetUniformLocation(program, "ltw_Fog.mode");
+    return e;
+}
+
+// 在 compat program 绘制前上传固定管线状态。矩阵来自 LTW 的矩阵栈，
+// 雾参数来自 glFog* 跟踪。
+void ltws_compat_upload_uniforms(GLuint program) {
+    if (!program || !ltws_program_is_compat(program)) return;
+    ltws_compat_uniform_cache_t* u = ltws_compat_cache_get(program);
+
+    float mv[16], proj[16], mvp[16], projinv[16];
+    if (!fp_get_matrix(GL_MODELVIEW_MATRIX, mv)) return;
+    if (!fp_get_matrix(GL_PROJECTION_MATRIX, proj)) return;
+    ltws_mat4_mul(mvp, proj, mv);
+    bool inv_ok = ltws_mat4_inverse(projinv, proj);
+
+    if (u->mvp >= 0) es3_functions.glUniformMatrix4fv(u->mvp, 1, GL_FALSE, mvp);
+    if (u->mv >= 0) es3_functions.glUniformMatrix4fv(u->mv, 1, GL_FALSE, mv);
+    if (u->proj >= 0) es3_functions.glUniformMatrix4fv(u->proj, 1, GL_FALSE, proj);
+    if (u->projinv >= 0 && inv_ok) es3_functions.glUniformMatrix4fv(u->projinv, 1, GL_FALSE, projinv);
+
+    GLfloat fog_color[4] = {0, 0, 0, 0};
+    GLfloat fog_density = 1.0f, fog_start = 0.0f, fog_end = 1.0f, fog_scale = 1.0f;
+    GLint fog_mode = 0x2601; // GL_LINEAR
+    fp_get_fog_state(fog_color, &fog_density, &fog_start, &fog_end, &fog_scale, &fog_mode);
+    if (u->fog_color >= 0) es3_functions.glUniform4fv(u->fog_color, 1, fog_color);
+    if (u->fog_density >= 0) es3_functions.glUniform1f(u->fog_density, fog_density);
+    if (u->fog_start >= 0) es3_functions.glUniform1f(u->fog_start, fog_start);
+    if (u->fog_end >= 0) es3_functions.glUniform1f(u->fog_end, fog_end);
+    if (u->fog_scale >= 0) es3_functions.glUniform1f(u->fog_scale, fog_scale);
+    if (u->fog_mode >= 0) es3_functions.glUniform1i(u->fog_mode, fog_mode);
+}
+
 GLuint glCreateProgram(void) {
     if(!current_context) return 0;
     GLuint phys_program = es3_functions.glCreateProgram();
@@ -314,8 +537,9 @@ void glAttachShader( 	GLuint program,
     es3_functions.glAttachShader(program, shader);
     program_info_t* program_info = unordered_map_get(current_context->program_map, (void*)program);
     shader_info_t* shader_info = unordered_map_get(current_context->shader_map, (void*)shader);
-    if(program_info == NULL || shader_info == NULL || shader_info->shader_type != GL_FRAGMENT_SHADER) return;
-    program_info->frag_shader = shader;
+    if(program_info == NULL || shader_info == NULL) return;
+    if(shader_info->shader_type == GL_FRAGMENT_SHADER) program_info->frag_shader = shader;
+    else if(shader_info->shader_type == GL_VERTEX_SHADER) program_info->vert_shader = shader;
 }
 
 void glBindFragDataLocation( 	GLuint program,
@@ -358,9 +582,29 @@ static void insert_fragout_pos(char* source, int* size, const char* name, GLuint
     }
 }
 
+static void ltws_bind_compat_attribs(GLuint program) {
+    es3_functions.glBindAttribLocation(program, 0, "ltw_Vertex");
+    es3_functions.glBindAttribLocation(program, 1, "ltw_Color");
+    es3_functions.glBindAttribLocation(program, 2, "ltw_MultiTexCoord0");
+    es3_functions.glBindAttribLocation(program, 3, "ltw_MultiTexCoord1");
+}
+
 void glLinkProgram(GLuint program) {
     if(!current_context) return;
     program_info_t* program_info = unordered_map_get(current_context->program_map, (void*)program);
+    if(program_info != NULL) {
+        bool compat = false;
+        if(program_info->vert_shader) {
+            shader_info_t* vs = unordered_map_get(current_context->shader_map, (void*)program_info->vert_shader);
+            if(vs != NULL && vs->compat) compat = true;
+        }
+        if(program_info->frag_shader) {
+            shader_info_t* fs = unordered_map_get(current_context->shader_map, (void*)program_info->frag_shader);
+            if(fs != NULL && fs->compat) compat = true;
+        }
+        program_info->compat = compat;
+        if(compat) ltws_bind_compat_attribs(program);
+    }
     if(program_info == NULL || program_info->frag_shader == 0) {
         // Don't have any fragment shader to patch the locations in, fall through.
         goto fallthrough;
@@ -467,6 +711,14 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const*string, co
     target_string[target_length] = 0;
 
 #undef SRC_LEN
+
+    // GLSL 1.20 固定管线内建兼容：必须在进入优化器之前改写（见函数注释）。
+    GLchar* compat_source = rewrite_compat_builtins(target_string, shader_info->shader_type);
+    if(compat_source != NULL) {
+        free(target_string);
+        target_string = compat_source;
+        shader_info->compat = true;
+    }
 
     size_t source_hash = hash_string(target_string);
     size_t source_hash2 = hash_fnv1a(target_string);

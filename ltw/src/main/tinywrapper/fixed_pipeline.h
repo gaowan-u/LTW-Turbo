@@ -190,6 +190,18 @@ bool fp_default_program_ready(void);
 // 返回 true 表示 pname 是固定管线矩阵且已写入 out（16 floats）
 bool fp_get_matrix(GLenum pname, GLfloat* out);
 
+// 查询固定管线雾状态（GLSL 1.20 兼容着色器使用）
+void fp_get_fog_state(GLfloat color[4], GLfloat* density, GLfloat* start,
+                      GLfloat* end, GLfloat* scale, GLint* mode);
+void fp_fogf(GLenum pname, GLfloat param);
+void fp_fogfv(GLenum pname, const GLfloat* params);
+void fp_fogi(GLenum pname, GLint param);
+void fp_fogiv(GLenum pname, const GLint* params);
+
+// GLSL 1.20 固定管线内建兼容（实现在 shader_wrapper.c）
+bool ltws_program_is_compat(GLuint program);
+void ltws_compat_upload_uniforms(GLuint program);
+
 // ---- Display list support ----
 // Minecraft <=1.12 renders entity models through glNewList/glCallList display
 // lists, which do not exist on GLES. The fixed pipeline records the

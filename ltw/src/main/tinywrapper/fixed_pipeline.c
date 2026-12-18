@@ -445,6 +445,16 @@ static GLsizei fp_submit_index_count = 0;
 static GLfloat* fp_quad_scratch = NULL;
 static GLsizei fp_quad_scratch_cap = 0;
 static GLfloat fp_current_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+// ---- 固定管线雾状态（GLSL 1.20 兼容着色器用）----
+// 桌面 glFog* 的参数由驱动保存，供 #version 120 着色器的 gl_Fog 结构体
+// 与 gl_FogFragCoord 使用。LTW 默认 shader 不渲染雾，但 mod 着色器会读。
+static GLfloat fp_fog_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+static GLfloat fp_fog_density = 1.0f;
+static GLfloat fp_fog_start = 0.0f;
+static GLfloat fp_fog_end = 1.0f;
+static GLint fp_fog_mode = 0x2601; // GL_LINEAR
+static GLfloat fp_fog_scale = 1.0f;
 static GLfloat fp_current_texcoord[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 
 // 客户端数组
@@ -2946,13 +2956,48 @@ void fp_unbind_default_program(void) {
     if(current_context) current_context->program = 0;
 }
 
+// GLSL 1.20 兼容着色器（DS 等 mod）绘制：应用仍用固定管线客户端数组提交
+// 顶点（glVertexPointer/glTexCoordPointer/glColorPointer），但目标是自定义
+// program。这里把 LTW 跟踪的客户端数组接到 program 的 ltw_* attribute
+// （链接时已固定到 0..3），并上传矩阵/雾 uniform。
+static bool fp_try_compat_program_draw(GLenum mode, GLint first, GLsizei count,
+                                       bool indexed, GLenum type, const void* indices) {
+    if(!current_context) return false;
+    GLuint prog = current_context->program;
+    if(prog == 0 || !ltws_program_is_compat(prog)) return false;
+    if(fp_vbo == 0) return false;
+    if(!fp_client_vertex_enabled || fp_client_vertex_size <= 0 || !fp_client_vertex_ptr)
+        return false;
+    // DS 的 BufferBuilder 走 CPU 交错数组；VBO 偏移路径暂不支持（保持原行为）。
+    if(fp_client_vertex_abo != 0) return false;
+
+    GLint old_abo = current_context->bound_buffers[0];
+    fp_upload_client_arrays(count, fp_client_texcoord1_touched);
+    fp_client_texcoord1_touched = false;
+    if((GLint)fp_vbo != old_abo)
+        glBindBuffer(GL_ARRAY_BUFFER, (GLuint)old_abo);
+
+    ltws_compat_upload_uniforms(prog);
+
+    if(indexed) es3_functions.glDrawElements(mode, count, type, indices);
+    else        es3_functions.glDrawArrays(mode, first, count);
+
+    es3_functions.glDisableVertexAttribArray(FP_ATTR_POS);
+    es3_functions.glDisableVertexAttribArray(FP_ATTR_UV);
+    es3_functions.glDisableVertexAttribArray(FP_ATTR_COLOR);
+    es3_functions.glDisableVertexAttribArray(FP_ATTR_UV1);
+    es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
+    return true;
+}
+
 // 无 program 时用默认 shader 绘制。应用已设置好 VAO attribute（MC 1.12
 // 的 Tessellator 用 glVertexAttribPointer + VBO），这里只切换 program。
 bool fp_try_draw_arrays(GLenum mode, GLint first, GLsizei count) {
     if(!current_context) return false;
     // 当前 program 由 glUseProgram 包装器 + 固定管线自身绑定路径统一维护，
     // 无需向驱动查询（应用有 program 时说明走的现代管线，固定管线不介入）
-    if(current_context->program != 0) return false;
+    if(current_context->program != 0)
+        return fp_try_compat_program_draw(mode, first, count, false, 0, NULL);
     if(!fp_bind_default_program()) return false;
     fp_prepare_client_arrays(count);
     es3_functions.glDrawArrays(mode, first, count);
@@ -2976,7 +3021,8 @@ void fp_clear_const_from_draw(void) {
 
 bool fp_try_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
     if(!current_context) return false;
-    if(current_context->program != 0) return false;
+    if(current_context->program != 0)
+        return fp_try_compat_program_draw(mode, 0, count, true, type, indices);
     // GL_ELEMENT_ARRAY_BUFFER 绑定属于 VAO：必须在切到私有 fp_vao 之前
     // 记录应用的 EBO（可能为 0=客户端索引），切过去后重新绑定，否则
     // indices 会被当作 fp_vao 里残留 EBO 的偏移，画出垃圾几何。
@@ -3027,6 +3073,64 @@ bool fp_get_matrix(GLenum pname, GLfloat* out) {
     }
     memcpy(out, fp_matrix_stack[mode][fp_matrix_top[mode]], FP_MATRIX_SIZE * sizeof(GLfloat));
     return true;
+}
+
+// ---- glFog* 状态跟踪 ----
+void fp_get_fog_state(GLfloat color[4], GLfloat* density, GLfloat* start,
+                      GLfloat* end, GLfloat* scale, GLint* mode) {
+    if(color) memcpy(color, fp_fog_color, sizeof(fp_fog_color));
+    if(density) *density = fp_fog_density;
+    if(start) *start = fp_fog_start;
+    if(end) *end = fp_fog_end;
+    if(scale) *scale = fp_fog_scale;
+    if(mode) *mode = fp_fog_mode;
+}
+
+static void fp_fog_set_param(GLenum pname, GLfloat param) {
+    switch(pname) {
+        case GL_FOG_MODE:    fp_fog_mode = (GLint)param; break;
+        case GL_FOG_DENSITY: fp_fog_density = param; break;
+        case GL_FOG_START:
+            fp_fog_start = param;
+            if(fp_fog_end != fp_fog_start)
+                fp_fog_scale = 1.0f / (fp_fog_end - fp_fog_start);
+            break;
+        case GL_FOG_END:
+            fp_fog_end = param;
+            if(fp_fog_end != fp_fog_start)
+                fp_fog_scale = 1.0f / (fp_fog_end - fp_fog_start);
+            break;
+        default: break;
+    }
+}
+
+void fp_fogf(GLenum pname, GLfloat param) {
+    fp_fog_set_param(pname, param);
+}
+void fp_fogfv(GLenum pname, const GLfloat* params) {
+    if(!params) return;
+    if(pname == GL_FOG_COLOR) {
+        fp_fog_color[0] = params[0];
+        fp_fog_color[1] = params[1];
+        fp_fog_color[2] = params[2];
+        fp_fog_color[3] = params[3];
+    } else {
+        fp_fog_set_param(pname, params[0]);
+    }
+}
+void fp_fogi(GLenum pname, GLint param) {
+    fp_fog_set_param(pname, (GLfloat)param);
+}
+void fp_fogiv(GLenum pname, const GLint* params) {
+    if(!params) return;
+    if(pname == GL_FOG_COLOR) {
+        fp_fog_color[0] = (GLfloat)params[0];
+        fp_fog_color[1] = (GLfloat)params[1];
+        fp_fog_color[2] = (GLfloat)params[2];
+        fp_fog_color[3] = (GLfloat)params[3];
+    } else {
+        fp_fog_set_param(pname, (GLfloat)params[0]);
+    }
 }
 
 // ---- Display list capture / replay ----

@@ -14,18 +14,20 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <GLES3/gl3.h>
+#include "fixed_pipeline.h"
 
-// Fixed-pipeline fog remains a no-op. Light state is tracked by fixed_pipeline_gl.c.
+// Fixed-pipeline fog is tracked for GLSL 1.20 compatibility shaders.
+// Light state is tracked by fixed_pipeline_gl.c.
 void glLightf(GLenum light, GLenum pname, GLfloat param) { (void)light; (void)pname; (void)param; }
 void glLighti(GLenum light, GLenum pname, GLint param) { (void)light; (void)pname; (void)param; }
 void glLightiv(GLenum light, GLenum pname, const GLint *params) { (void)light; (void)pname; (void)params; }
 void glLightModelf(GLenum pname, GLfloat param) { (void)pname; (void)param; }
 void glLightModeli(GLenum pname, GLint param) { (void)pname; (void)param; }
 void glLightModeliv(GLenum pname, const GLint *params) { (void)pname; (void)params; }
-void glFogf(GLenum pname, GLfloat param) { (void)pname; (void)param; }
-void glFogfv(GLenum pname, const GLfloat *params) { (void)pname; (void)params; }
-void glFogi(GLenum pname, GLint param) { (void)pname; (void)param; }
-void glFogiv(GLenum pname, const GLint *params) { (void)pname; (void)params; }
+void glFogf(GLenum pname, GLfloat param) { fp_fogf(pname, param); }
+void glFogfv(GLenum pname, const GLfloat *params) { fp_fogfv(pname, params); }
+void glFogi(GLenum pname, GLint param) { fp_fogi(pname, param); }
+void glFogiv(GLenum pname, const GLint *params) { fp_fogiv(pname, params); }
 void stub_glCullFace() {
 }
 void stub_glFrontFace() {
