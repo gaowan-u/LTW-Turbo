@@ -158,6 +158,13 @@ void fp_texture_upload_invalidate(void);
 void fp_set_alpha_test(bool enabled);
 void fp_alpha_func(GLenum func, GLfloat ref);
 
+// 桌面固定管线状态查询模拟（GL_TEXTURE_2D / GL_ALPHA_TEST* / GL_DEPTH_WRITEMASK /
+// GL_LIGHTING / GL_NORMALIZE / GL_RESCALE_NORMAL）。返回 true 表示已写入 out。
+bool fp_query_fixed_state_int(GLenum pname, GLint* out);
+bool fp_query_fixed_state_float(GLenum pname, GLfloat* out);
+// glDepthMask 包装器通知
+void fp_set_depth_mask(bool enabled);
+
 // 混合状态 CPU 跟踪：glEnable/glDisable(GL_BLEND) 与
 // glBlendFunc/glBlendFuncSeparate 包装器通知。批次快照与状态对比依赖
 // 这些值（F3 每行的 drawRect 会在行间开关混合/换 blend func，若每次都
@@ -181,6 +188,8 @@ void fp_unbind_default_program(void);
 // GLES 3.x 禁止客户端数组指针，MC 1.12 的 glVertexPointer 传 CPU 指针，
 // 必须在绘制时把数据拷贝到 VBO。返回 true 表示已设置。
 bool fp_prepare_client_arrays(GLsizei count);
+// 当前是否有可上传的固定管线客户端数组（quads/兼容 shader 路径共用）
+bool fp_client_arrays_compat_ready(void);
 
 // 清除 Tessellator 物品路径的一次性常量 lightmap（绘制后调用，防泄漏）
 void fp_clear_const_from_draw(void);

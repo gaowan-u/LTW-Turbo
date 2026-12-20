@@ -240,14 +240,31 @@ static void quads_draw_triangles(GLsizei quads, const uint32_t* indices, GLuint 
     GLint eab = 0;
     es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eab);
 
-    if(ltw_tex_trace) {
+    // 只在自定义 program 下记录（固定管线绘制每帧数百次，无条件打印会
+    // 生成数 GB 日志且掩盖真正需要关注的自定义 shader 接管）。
+    if(ltw_tex_trace && ctx->program != 0) {
         LTW_ERROR_PRINTF("[GTR] quads pre prog=%u quads=%d client=%d f%d",
-                         ctx->program ? (unsigned)ctx->program : 0u,
+                         (unsigned)ctx->program,
                          (int)quads, client_arrays ? 1 : 0,
                          (int)fp_tex_trace_seq());
     }
-    // 无 program 时用固定管线默认 shader（MC 1.12 GUI 的 QUADS 即时模式路径）
-    bool fp_bound = fp_bind_default_program();
+    // 无 program 时用固定管线默认 shader（MC 1.12 GUI 的 QUADS 即时模式路径）；
+    // 应用绑定了自定义 program（如 DS 的 DROPS/AURORA/FROST shader）时绝不能
+    // 覆盖成默认 shader：保留应用 program/VAO/attributes，只把 QUADS 展开成
+    // TRIANGLES 索引绘制。兼容 shader 需要先上传 LTW 跟踪的固定管线矩阵/雾
+    // uniform；若它走固定管线客户端数组则照常上传；应用自己的 VBO attributes
+    // （GpuDrops 的 Prev/Move/Info/...）不能被覆盖。
+    GLuint app_program = ctx->program;
+    bool fp_bound = false;
+    bool upload_client = false;
+    if(app_program == 0) {
+        fp_bound = fp_bind_default_program();
+    } else if(ltws_program_is_compat(app_program)) {
+        ltws_compat_upload_uniforms(app_program);
+        if(fp_client_arrays_compat_ready()) {
+            upload_client = true;
+        }
+    }
     // GL_ELEMENT_ARRAY_BUFFER 绑定属于当前 VAO：fp_bind_default_program 已切到
     // 私有 fp_vao，必须在这里把 scratch EBO 绑进 fp_vao，再上传索引并绘制，
     // 否则 glDrawElements 会读到 fp_vao 里残留的旧 EBO（时序相关，偶发黑块）。
@@ -299,7 +316,13 @@ static void quads_draw_triangles(GLsizei quads, const uint32_t* indices, GLuint 
         fp_clear_const_from_draw();
         fp_unbind_default_program();
     } else {
+        if(upload_client) {
+            fp_prepare_client_arrays(quads * 4);
+        }
         es3_functions.glDrawElements(GL_TRIANGLES, tri_count, GL_UNSIGNED_INT, NULL);
+        if(upload_client) {
+            fp_clear_const_from_draw();
+        }
     }
 
     // fp_unbind_default_program 已恢复应用 VAO，这里恢复它原来的 EAB 绑定。

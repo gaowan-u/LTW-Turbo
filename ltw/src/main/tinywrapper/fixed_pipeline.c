@@ -372,6 +372,13 @@ static GLfloat fp_last_lightmap_uv[2] = {0.5f, 0.5f};
 static bool fp_alpha_test = false;
 static GLenum fp_alpha_test_func = 0x0207;   // GL_ALWAYS
 static GLfloat fp_alpha_ref = 0.0f;
+// 桌面固定管线状态查询（glGetIntegerv/glGetBooleanv/glGetFloatv）模拟所需的状态：
+// GLES 3.x 不认识这些 pname，直接转发会得到 GL_INVALID_ENUM 且输出保持不变。
+// DS 的 OpenGlState 用它们做快照/恢复，读回 0 会把 GL_TEXTURE_2D、alpha test、
+// depthMask 等错误地关掉。这里按真实调用顺序跟踪。
+static bool fp_depth_mask = true;
+static bool fp_normalize_enabled = false;
+static bool fp_rescale_normal_enabled = false;
 // 混合状态 CPU 跟踪：GL_BLEND 开关 + blend func。桌面 GL 默认 blend func
 // 是 (ONE, ZERO)；MC 的 GlStateManager 总在 enableBlend 前显式设置，
 // 这里主要用于批次快照的对比/应用/恢复。
@@ -589,6 +596,7 @@ static fp_texfmt_entry_t fp_texfmt_cache[FP_TEXFMT_CACHE_SIZE];
 static uint32_t fp_texfmt_epoch = 1;
 
 // 前向声明
+static int fp_texenv_unit_index(GLenum unit);
 static void fp_set_default_uniforms(void);
 static void fp_refresh_bound_texture(void);
 static void fp_batch_begin(void);
@@ -830,6 +838,46 @@ void fp_set_fixed_lighting_cap(GLenum cap, bool enabled) {
     else if(cap == GL_LIGHT0) fp_light_enabled[0] = enabled;
     else if(cap == GL_LIGHT1) fp_light_enabled[1] = enabled;
     else if(cap == GL_COLOR_MATERIAL) fp_color_material_enabled = enabled;
+    else if(cap == GL_NORMALIZE) fp_normalize_enabled = enabled;
+    else if(cap == GL_RESCALE_NORMAL) fp_rescale_normal_enabled = enabled;
+}
+
+// glDepthMask 包装器通知
+void fp_set_depth_mask(bool enabled) { fp_depth_mask = enabled; }
+
+// 桌面固定管线状态查询模拟。返回 true 表示 pname 已由 LTW 的 CPU 跟踪状态
+// 回答，调用方不能再转发给 GLES（GLES 会报 GL_INVALID_ENUM 并保留旧值）。
+bool fp_query_fixed_state_int(GLenum pname, GLint* out) {
+    if(!out) return false;
+    switch(pname) {
+        case GL_TEXTURE_2D: {
+            int idx = fp_texenv_unit_index(fp_active_texture);
+            if(idx < 0 || idx >= FP_TEXENV_UNITS) return false;
+            *out = fp_texture_enabled[idx] ? 1 : 0;
+            return true;
+        }
+        case GL_ALPHA_TEST:      *out = fp_alpha_test ? 1 : 0; return true;
+        case GL_ALPHA_TEST_FUNC: *out = (GLint)fp_alpha_test_func; return true;
+        case GL_LIGHTING:        *out = fp_lighting_enabled ? 1 : 0; return true;
+        case GL_DEPTH_WRITEMASK: *out = fp_depth_mask ? 1 : 0; return true;
+        case GL_NORMALIZE:       *out = fp_normalize_enabled ? 1 : 0; return true;
+        case GL_RESCALE_NORMAL:  *out = fp_rescale_normal_enabled ? 1 : 0; return true;
+        default: return false;
+    }
+}
+
+bool fp_query_fixed_state_float(GLenum pname, GLfloat* out) {
+    if(!out) return false;
+    if(pname == GL_ALPHA_TEST_REF) {
+        *out = fp_alpha_ref;
+        return true;
+    }
+    GLint iv;
+    if(fp_query_fixed_state_int(pname, &iv)) {
+        *out = (GLfloat)iv;
+        return true;
+    }
+    return false;
 }
 
 void fp_set_color_material(GLenum face, GLenum mode) {
@@ -1570,6 +1618,9 @@ void fp_init(void) {
     fp_blend_dfactor_rgb = GL_ZERO;
     fp_blend_sfactor_alpha = GL_ONE;
     fp_blend_dfactor_alpha = GL_ZERO;
+    fp_depth_mask = true;
+    fp_normalize_enabled = false;
+    fp_rescale_normal_enabled = false;
 
     // 显示列表 CPU 快照保留，但 GL 对象句柄随旧 context 失效，清零后惰性重建
     fp_dl_reset_caches();
@@ -2655,6 +2706,12 @@ static void fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
     glBindBuffer(GL_ARRAY_BUFFER, (GLuint)old_abo);
 }
 
+// 供 quads 路径判断：当前是否有可用固定管线客户端数组（兼容 shader 需要上传）
+bool fp_client_arrays_compat_ready(void) {
+    return fp_client_vertex_enabled && fp_client_vertex_size > 0 &&
+           fp_client_vertex_ptr && fp_client_vertex_abo == 0;
+}
+
 bool fp_prepare_client_arrays(GLsizei count) {
     if(!fp_program) fp_ensure_program();
     if(!fp_program) return false;
@@ -2970,7 +3027,12 @@ bool fp_prepare_client_arrays(GLsizei count) {
                          fp_last_usetex, fp_bound_single_channel ? 1 : 0,
                          dl_replay_active ? 1 : 0);
     }
-    if(ltw_tex_trace && count >= 256) {
+    // 只在可疑状态（有纹理但 GL_TEXTURE_2D 关闭，或自定义 program 被默认管线
+    // 接管）时记录，避免正常帧每个绘制刷一 行导致日志数 GB。
+    if(ltw_tex_trace && count >= 256 &&
+       ((fp_bound_texture != 0 && !fp_texture_enabled[0]) ||
+        (current_context && current_context->program != 0 &&
+         current_context->program != fp_program))) {
         LTW_ERROR_PRINTF("[GTR] draw cnt=%d en0=%d tex0=%u act=0x%x use=%d dl=%d prog=%u f%d",
                          (int)count, fp_texture_enabled[0] ? 1 : 0,
                          (unsigned)fp_bound_texture, (unsigned)fp_active_texture,
@@ -3568,7 +3630,9 @@ static bool fp_begin_dl_replay(void) {
 
     // 固定管线只消费 unit0 的纹理；先记录应用的活动单元与 unit0 绑定
     fp_refresh_bound_texture();
-    if(ltw_tex_trace) {
+    if(ltw_tex_trace &&
+       (!fp_texture_enabled[0] ||
+        (current_context && current_context->program != 0))) {
         LTW_ERROR_PRINTF("[GTR] dlbegin en0=%d act=0x%x tex0=%u prog=%u f%d",
                          fp_texture_enabled[0] ? 1 : 0,
                          (unsigned)fp_active_texture, (unsigned)fp_bound_texture,
@@ -3654,7 +3718,8 @@ static void fp_end_dl_replay(void) {
                          (int)ltw_tex_trace_frame);
     }
     fp_texture_enabled[0] = dl_saved_texture_enabled;
-    if(ltw_tex_trace) {
+    if(ltw_tex_trace &&
+       (!fp_texture_enabled[0] || !dl_saved_texture_enabled)) {
         LTW_ERROR_PRINTF("[GTR] dlend en0=%d act=0x%x tex0=%u f%d",
                          fp_texture_enabled[0] ? 1 : 0,
                          (unsigned)dl_saved_active_tex, (unsigned)dl_saved_bound_tex,

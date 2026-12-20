@@ -453,7 +453,8 @@ void glAlphaFunc(GLenum func, GLfloat ref) {
 // ---- 状态查询：固定管线矩阵走内部栈，其余透传 GLES ----
 void glGetFloatv(GLenum pname, GLfloat* params) {
     if(!current_context) return;
-    if(!fp_get_matrix(pname, params)) {
+    if(!fp_get_matrix(pname, params) &&
+       !fp_query_fixed_state_float(pname, params)) {
         es3_functions.glGetFloatv(pname, params);
     }
 }
@@ -482,7 +483,7 @@ void glGetDoublev(GLenum pname, GLdouble* params) {
     if(!current_context || !params) return;
     GLfloat tmp[FP_MATRIX_SIZE];
     bool is_matrix = fp_get_matrix(pname, tmp);
-    if(!is_matrix) {
+    if(!is_matrix && !fp_query_fixed_state_float(pname, tmp)) {
         es3_functions.glGetFloatv(pname, tmp);
     }
     // 之前直接把 float 位模式写进 double 缓冲区，值全是垃圾；必须逐元素转换。
@@ -492,7 +493,9 @@ void glGetDoublev(GLenum pname, GLdouble* params) {
 }
 void glGetBooleanv(GLenum pname, GLboolean* params) {
     if(!current_context) return;
-    GLint tmp;
-    es3_functions.glGetIntegerv(pname, &tmp);
+    GLint tmp = 0;
+    if(!fp_query_fixed_state_int(pname, &tmp)) {
+        es3_functions.glGetIntegerv(pname, &tmp);
+    }
     *params = tmp ? GL_TRUE : GL_FALSE;
 }

@@ -590,6 +590,7 @@ void glDepthFunc(GLenum func) {
 void glDepthMask(GLboolean flag) {
     if(!current_context) return;
     fp_flush_immediate_batch();
+    fp_set_depth_mask(flag != GL_FALSE);
     es3_functions.glDepthMask(flag);
 }
 void glColorMask(GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha) {
@@ -1008,6 +1009,10 @@ void glBindVertexArray(GLuint array) {
 
 void glGetIntegerv(GLenum pname, GLint* data) {
     if(!current_context) return;
+    // 桌面固定管线状态查询：GLES 不支持这些 pname，必须用 LTW 跟踪值回答，
+    // 否则返回 0 会让 DS 的 OpenGlState.pop() 把 GL_TEXTURE_2D / alpha test /
+    // depthMask 等错误关闭（白水/白手臂根因）。
+    if(fp_query_fixed_state_int(pname, data)) return;
     switch (pname) {
         case GL_NUM_EXTENSIONS:
             es3_functions.glGetIntegerv(pname, data);
