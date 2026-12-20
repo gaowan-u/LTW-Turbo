@@ -503,6 +503,8 @@ static GLfloat fp_last_lightmap_uv_snap[2] = {0.0f, 0.0f};
 // 诊断：LTW_LIGHTMAP_TRACE=1 时打印 lightmap 相关状态变化
 // （定位掉落物/手持物品昼夜亮度问题的临时探针，定位后移除）
 bool ltw_lightmap_trace = false;
+bool ltw_tex_trace = false;
+static unsigned ltw_tex_trace_frame = 0;
 static int ltw_lm_trace_state = -1;
 // [TEX] v2：ITEM 绘制 pending 标记（prepare 置位，set_default_uniforms 末尾消费打印）
 static bool fp_tex_probe_pending = false;
@@ -1527,6 +1529,13 @@ void fp_init(void) {
         ltw_config_init();
         ltw_lightmap_trace = ltw_config_get_bool("lightmapTrace", false);
     }
+    if(getenv("LTW_TEX_TRACE")) {
+        ltw_tex_trace = env_istrue("LTW_TEX_TRACE");
+    } else {
+        ltw_config_init();
+        ltw_tex_trace = ltw_config_get_bool("texTrace", false);
+    }
+    ltw_tex_trace_frame = 0;
     ltw_lm_trace_state = -1;
     fp_client_active_texture = GL_TEXTURE0;
     fp_active_texture = GL_TEXTURE0;
@@ -1924,7 +1933,16 @@ static int fp_texenv_unit_index(GLenum unit) {
 // （GL_TEXTURE_2D 是 per-unit 的桌面状态，unit1 的 disable 不能影响 unit0）。
 void fp_set_texture_enabled(bool enabled) {
     int idx = fp_texenv_unit_index(fp_active_texture);
-    if(idx >= 0 && idx < FP_TEXENV_UNITS) fp_texture_enabled[idx] = enabled;
+    if(idx >= 0 && idx < FP_TEXENV_UNITS) {
+        if(ltw_tex_trace && fp_texture_enabled[idx] != enabled) {
+            LTW_ERROR_PRINTF("[GTR] tee unit=0x%x idx=%d %d->%d en0=%d f%d",
+                             (unsigned)fp_active_texture, idx,
+                             fp_texture_enabled[idx] ? 1 : 0, enabled ? 1 : 0,
+                             fp_texture_enabled[0] ? 1 : 0,
+                             (int)ltw_tex_trace_frame);
+        }
+        fp_texture_enabled[idx] = enabled;
+    }
 }
 // MathCode: 实体真实光照窗口锚——lightmap 单元（unit1）的启用状态。
 // MC enableLightmap~disableLightmap 之间设置的 multiTexCoord2f(GL_TEXTURE1)
@@ -1936,9 +1954,20 @@ bool fp_lightmap_enabled(void) {
 // 显示列表回放专用：TEXTURE_ENABLE op 录制时来自 unit0 的
 // glEnable/glDisable(GL_TEXTURE_2D)，回放时固定写 unit0 槽位。
 void fp_set_unit0_texture_enabled(bool enabled) {
+    if(ltw_tex_trace && fp_texture_enabled[0] != enabled) {
+        LTW_ERROR_PRINTF("[GTR] tee0dl %d->%d f%d",
+                         fp_texture_enabled[0] ? 1 : 0, enabled ? 1 : 0,
+                         (int)ltw_tex_trace_frame);
+    }
     fp_texture_enabled[0] = enabled;
 }
 void fp_set_active_texture(GLuint unit) {
+    if(ltw_tex_trace && unit != fp_active_texture) {
+        LTW_ERROR_PRINTF("[GTR] act 0x%x->0x%x prog=%u f%d",
+                         (unsigned)fp_active_texture, (unsigned)unit,
+                         current_context ? (unsigned)current_context->program : 0u,
+                         (int)ltw_tex_trace_frame);
+    }
     fp_active_texture = unit;
     if(unit == GL_TEXTURE0) {
         fp_refresh_bound_texture();
@@ -2941,6 +2970,14 @@ bool fp_prepare_client_arrays(GLsizei count) {
                          fp_last_usetex, fp_bound_single_channel ? 1 : 0,
                          dl_replay_active ? 1 : 0);
     }
+    if(ltw_tex_trace && count >= 256) {
+        LTW_ERROR_PRINTF("[GTR] draw cnt=%d en0=%d tex0=%u act=0x%x use=%d dl=%d prog=%u f%d",
+                         (int)count, fp_texture_enabled[0] ? 1 : 0,
+                         (unsigned)fp_bound_texture, (unsigned)fp_active_texture,
+                         fp_last_usetex, dl_replay_active ? 1 : 0,
+                         current_context ? (unsigned)current_context->program : 0u,
+                         (int)ltw_tex_trace_frame);
+    }
     return true;
 }
 
@@ -2966,10 +3003,30 @@ static bool fp_try_compat_program_draw(GLenum mode, GLint first, GLsizei count,
     GLuint prog = current_context->program;
     if(prog == 0 || !ltws_program_is_compat(prog)) return false;
     if(fp_vbo == 0) return false;
-    if(!fp_client_vertex_enabled || fp_client_vertex_size <= 0 || !fp_client_vertex_ptr)
+    if(!fp_client_vertex_enabled || fp_client_vertex_size <= 0 || !fp_client_vertex_ptr) {
+        if(ltw_tex_trace) {
+            LTW_ERROR_PRINTF("[GTR] compat noarray prog=%u cnt=%d ven=%d vsize=%d vptr=%p f%d",
+                             (unsigned)prog, (int)count, fp_client_vertex_enabled ? 1 : 0,
+                             fp_client_vertex_size, fp_client_vertex_ptr,
+                             (int)ltw_tex_trace_frame);
+        }
         return false;
+    }
     // DS 的 BufferBuilder 走 CPU 交错数组；VBO 偏移路径暂不支持（保持原行为）。
-    if(fp_client_vertex_abo != 0) return false;
+    if(fp_client_vertex_abo != 0) {
+        if(ltw_tex_trace) {
+            LTW_ERROR_PRINTF("[GTR] compat vbo prog=%u cnt=%d abo=%d f%d",
+                             (unsigned)prog, (int)count, fp_client_vertex_abo,
+                             (int)ltw_tex_trace_frame);
+        }
+        return false;
+    }
+    if(ltw_tex_trace) {
+        LTW_ERROR_PRINTF("[GTR] compat prog=%u cnt=%d en0=%d tex0=%u act=0x%x f%d",
+                         (unsigned)prog, (int)count, fp_texture_enabled[0] ? 1 : 0,
+                         (unsigned)fp_bound_texture, (unsigned)fp_active_texture,
+                         (int)ltw_tex_trace_frame);
+    }
 
     GLint old_abo = current_context->bound_buffers[0];
     fp_upload_client_arrays(count, fp_client_texcoord1_touched);
@@ -3482,7 +3539,17 @@ static uint32_t fp_dl_read_idx(const void* src, GLenum type, GLsizei i) {
 // 帧首天空/云 DL 消费上帧手持 mc2f 残留 (0,240) → 天空灰/白云黑；清后帧首
 // 快照无效，天空/云 uselm=0 满亮（vanilla 语义）。生物/掉落物渲染前 MC 都会
 // 重新 setLightmap，不受影响。
+unsigned fp_tex_trace_seq(void) { return ltw_tex_trace_frame; }
+
 void fp_frame_reset_lightmap(void) {
+    if(ltw_tex_trace) {
+        ltw_tex_trace_frame++;
+        LTW_ERROR_PRINTF("[GTR] frame %u en0=%d en1=%d act=0x%x tex0=%u prog=%u",
+                         ltw_tex_trace_frame, fp_texture_enabled[0] ? 1 : 0,
+                         fp_texture_enabled[1] ? 1 : 0,
+                         (unsigned)fp_active_texture, (unsigned)fp_bound_texture,
+                         current_context ? (unsigned)current_context->program : 0u);
+    }
     fp_multi_lm_valid = false;
     fp_last_lightmap_uv_valid = false;
     fp_last_lightmap_uv_snap[0] = 0.0f;
@@ -3501,6 +3568,13 @@ static bool fp_begin_dl_replay(void) {
 
     // 固定管线只消费 unit0 的纹理；先记录应用的活动单元与 unit0 绑定
     fp_refresh_bound_texture();
+    if(ltw_tex_trace) {
+        LTW_ERROR_PRINTF("[GTR] dlbegin en0=%d act=0x%x tex0=%u prog=%u f%d",
+                         fp_texture_enabled[0] ? 1 : 0,
+                         (unsigned)fp_active_texture, (unsigned)fp_bound_texture,
+                         current_context ? (unsigned)current_context->program : 0u,
+                         (int)ltw_tex_trace_frame);
+    }
     dl_saved_active_tex = (GLint)fp_active_texture;
     dl_saved_bound_tex = (GLint)fp_bound_texture;
     dl_saved_texture_valid = (fp_bound_texture != 0);
@@ -3573,7 +3647,19 @@ static void fp_end_dl_replay(void) {
     fp_bound_texture = (GLuint)dl_saved_bound_tex; // unit0 绑定已还原，同步跟踪
     fp_bound_texture_valid = true;
     fp_bound_single_channel = dl_saved_single_channel;
+    if(ltw_tex_trace && fp_texture_enabled[0] != dl_saved_texture_enabled) {
+        LTW_ERROR_PRINTF("[GTR] dlend restore en0 %d->%d f%d",
+                         fp_texture_enabled[0] ? 1 : 0,
+                         dl_saved_texture_enabled ? 1 : 0,
+                         (int)ltw_tex_trace_frame);
+    }
     fp_texture_enabled[0] = dl_saved_texture_enabled;
+    if(ltw_tex_trace) {
+        LTW_ERROR_PRINTF("[GTR] dlend en0=%d act=0x%x tex0=%u f%d",
+                         fp_texture_enabled[0] ? 1 : 0,
+                         (unsigned)dl_saved_active_tex, (unsigned)dl_saved_bound_tex,
+                         (int)ltw_tex_trace_frame);
+    }
     es3_functions.glActiveTexture((GLenum)dl_saved_active_tex);
     // 同步内部活动单元跟踪，避免后续 glBindTexture 的刷新判断用旧值
     fp_active_texture = (GLenum)dl_saved_active_tex;

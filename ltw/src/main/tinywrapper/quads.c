@@ -240,6 +240,12 @@ static void quads_draw_triangles(GLsizei quads, const uint32_t* indices, GLuint 
     GLint eab = 0;
     es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eab);
 
+    if(ltw_tex_trace) {
+        LTW_ERROR_PRINTF("[GTR] quads pre prog=%u quads=%d client=%d f%d",
+                         ctx->program ? (unsigned)ctx->program : 0u,
+                         (int)quads, client_arrays ? 1 : 0,
+                         (int)fp_tex_trace_seq());
+    }
     // 无 program 时用固定管线默认 shader（MC 1.12 GUI 的 QUADS 即时模式路径）
     bool fp_bound = fp_bind_default_program();
     // GL_ELEMENT_ARRAY_BUFFER 绑定属于当前 VAO：fp_bind_default_program 已切到

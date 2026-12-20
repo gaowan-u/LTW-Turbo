@@ -109,6 +109,8 @@ void fp_vertex_pointer(GLint size, GLenum type, GLsizei stride, const void* poin
 void fp_texcoord_pointer(GLint size, GLenum type, GLsizei stride, const void* pointer);
 void fp_note_vbo_upload(GLuint abo, GLintptr offset, GLsizeiptr size, const void* data);
 extern bool ltw_lightmap_trace;
+extern bool ltw_tex_trace;
+unsigned fp_tex_trace_seq(void);
 extern float fp_multi_lm_uv[2];
 extern bool fp_multi_lm_valid;
 extern float fp_cur_lm_uv[2];
