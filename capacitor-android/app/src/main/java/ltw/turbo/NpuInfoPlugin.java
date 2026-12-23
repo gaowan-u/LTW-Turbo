@@ -1,5 +1,6 @@
 package ltw.turbo;
 
+import android.content.pm.FeatureInfo;
 import android.content.pm.PackageManager;
 import android.os.Build;
 
@@ -55,9 +56,9 @@ public class NpuInfoPlugin extends Plugin {
 
         JSONArray matchedFeatures = new JSONArray();
         try {
-            PackageManager.FeatureInfo[] features = pm.getSystemAvailableFeatures();
+            FeatureInfo[] features = pm.getSystemAvailableFeatures();
             if (features != null) {
-                for (PackageManager.FeatureInfo feature : features) {
+                for (FeatureInfo feature : features) {
                     if (feature == null || feature.name == null) continue;
                     String lower = feature.name.toLowerCase(Locale.ROOT);
                     if (lower.contains("npu") || lower.contains("neural") || lower.contains("neuro")
