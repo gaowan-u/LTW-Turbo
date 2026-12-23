@@ -8,6 +8,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(AllFilesAccessPlugin.class);
+        registerPlugin(NpuInfoPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

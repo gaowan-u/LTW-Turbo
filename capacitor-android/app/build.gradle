@@ -3,6 +3,13 @@ apply plugin: 'com.android.application'
 android {
     namespace = "ltw.turbo"
     compileSdk = rootProject.ext.compileSdkVersion
+    ndkVersion = "28.2.13676358"
+
+    externalNativeBuild {
+        ndkBuild {
+            path file("src/main/cpp/Android.mk")
+        }
+    }
     
     packagingOptions {
         pickFirst "lib/**/libltw_turbo.so"

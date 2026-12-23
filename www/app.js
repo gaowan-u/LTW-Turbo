@@ -200,8 +200,53 @@ const INFO=[
 
 const el=h=>{const t=document.createElement('template');t.innerHTML=h.trim();return t.content.firstChild};
 const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let current='home'; const stack=[];
 let menuRow=null;
+let NPU_INFO=null, NPU_STATE='loading';
+
+function npuSummary(){
+  if(NPU_STATE==='loading') return '检测中…';
+  if(NPU_STATE==='error'||!NPU_INFO) return '不可用';
+  return NPU_INFO.summary||(NPU_INFO.hasNpu?'已检测到':'未检测到');
+}
+function npuDetailRows(){
+  if(NPU_STATE==='loading') return [{label:'NPU',value:'检测中…'}];
+  if(NPU_STATE==='error'||!NPU_INFO) return [{label:'NPU',value:'不可用（未连接 Android 壳）'}];
+  const i=NPU_INFO;
+  const rows=[];
+  rows.push({label:'NPU',value:i.summary||'未检测到'});
+  rows.push({label:'检测状态',
+    value:i.confidence==='confirmed'?'已由 NNAPI 加速器确认'
+      :i.confidence==='inferred'?'按 SoC 型号推断（NNAPI 未暴露加速器）'
+      :'未发现 NPU 支持'});
+  rows.push({label:'SoC',value:([i.socManufacturer,i.socModel].filter(Boolean).join(' ')||i.hardware||'未知')});
+  const devs=Array.isArray(i.nnapiDevices)?i.nnapiDevices:[];
+  let devText='无可用设备';
+  if(devs.length){
+    devText=devs.map(d=>{
+      const extra=[d.type,d.version&&d.version!=='unknown'?'v'+d.version:'',d.featureLevel>=0?'FL '+d.featureLevel:'',d.extensions>=0?d.extensions+' 个扩展':''].filter(Boolean).join('，');
+      return '• '+d.name+(extra?'（'+extra+'）':'');
+    }).join('\n');
+  }else if(i.nnapiError){
+    devText='不可用：'+i.nnapiError;
+  }
+  rows.push({label:'NNAPI 设备',value:devText});
+  rows.push({label:'权限说明',value:'无需额外权限（仅读取系统公开的设备信息）'});
+  return rows;
+}
+async function loadNpuInfo(){
+  try{
+    const P=window.Capacitor?.Plugins?.NpuInfo;
+    if(!P) throw new Error('plugin unavailable');
+    NPU_INFO=await P.detect();
+    NPU_STATE='ready';
+  }catch(e){
+    NPU_STATE='error';
+  }
+  if(current==='home') renderHome();
+  renderInfo();
+}
 
 function applyAccent(c){ document.documentElement.style.setProperty('--accent',c); document.documentElement.style.setProperty('--accent-soft',c+'24'); }
 function applyTheme(i){ document.documentElement.dataset.theme=['auto','light','dark'][i]; }
@@ -420,6 +465,7 @@ function renderHome(){
    <div class="actions"><button id="act-plan">方案：${PLANS[Math.min(Store.get('plan',0),PLANS.length-1)]}</button><button id="act-search">搜索</button><button id="act-lab">实验室</button></div>
    <section class="card"><div class="card-title">状态概览</div>
     <div class="row"><span class="label">外壳</span><span class="value">Capacitor</span></div>
+    <div class="row"><span class="label">NPU</span><span class="value">${esc(npuSummary())}</span></div>
     <div class="row"><span class="label">主题</span><span class="value">${['跟随系统','浅色','深色'][Store.get('theme',0)]}</span></div>
     <div class="row"><span class="label">强调色</span><span class="value">${Store.get('accent',ACCENTS[0])}</span></div>
    </section>`;
@@ -430,11 +476,13 @@ function renderHome(){
 
 function renderInfo(){
   const host=$('#view-info'); host.innerHTML='';
-  INFO.forEach(g=>{
-    const card=el(`<section class="card"><div class="card-title">${g.title}</div></section>`);
+  const groups=INFO.slice();
+  groups.splice(1,0,{title:'设备与 NPU',rows:npuDetailRows()});
+  groups.forEach(g=>{
+    const card=el(`<section class="card"><div class="card-title">${esc(g.title)}</div></section>`);
     g.rows.forEach(r=>{
       const val=r.key==='version'?APP_VERSION:r.value;
-      const row=el(`<div class="row info"><div class="label">${r.label}</div>${r.href?`<a class="value link" href="${r.href}" target="_blank" rel="noopener">${val}</a>`:`<div class="value">${val}</div>`}</div>`);
+      const row=el(`<div class="row info"><div class="label">${esc(r.label)}</div>${r.href?`<a class="value link" href="${r.href}" target="_blank" rel="noopener">${esc(val)}</a>`:`<div class="value">${esc(val)}</div>`}</div>`);
       if(r.href) row.querySelector('a').onclick=e=>{
         const B=window.Capacitor?.Plugins?.Browser;
         if(B){ e.preventDefault(); B.open({url:r.href}).catch(()=>{}); }
@@ -562,6 +610,7 @@ $('#scan-modal').onclick=e=>{ if(e.target===$('#scan-modal')){ stopScan(); $('#s
   applyAccent(Store.get('accent',ACCENTS[0]));
   applyTheme(Store.get('theme',0));
   renderSettings(); renderInfo(); switchView('home',false);
+  loadNpuInfo();
   if(window.Capacitor?.Plugins?.Filesystem) ensureAllFilesAccess(false);
 })();
 
