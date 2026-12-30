@@ -308,6 +308,12 @@ static const char* fp_fragment_shader_tpl =
     "        vec2 lmuv2 = uUseColor ? uColor.xy : uLightMapUV4.xy;\n"
     "        fc.rgb *= texture(uLightMap, (lmuv2 + 0.5) / 16.0).rgb;\n"
     "    }\n"
+    // 固定管线多纹理：Forge CloudRenderer 把世界云色写进 unit1 的 1x1
+    // COLOR_TEX 并按 GL_MODULATE 与 unit0 云纹理相乘（原版/Forge 云几何
+    // 顶点色只含 0.7/0.8/0.9 面明暗，不含昼夜天气色）。忽略 unit1 会让
+    // 夜间雨天云保持白底灰（2026-12-30 夜间云亮白根因）。1x1 纹理任意
+    // 坐标等价，取中心 (0.5,0.5)。
+    "    else if(uUseLightMap == 3) fc *= texture(uLightMap, vec2(0.5));\n"
     "%s"
     "    bool atpass = true;\n"
     "    if(uAlphaFunc == 0) atpass = false;\n"
@@ -568,6 +574,10 @@ static GLuint fp_bound_texture = 0;
 // unit1（光照贴图）绑定纹理，由 glBindTexture 包装器按活动单元 CPU 维护。
 // 方块渲染时 MC 每帧把它绑到 lightmap 纹理（16x16 亮度渐变）。
 static GLuint fp_bound_texture1 = 0;
+// unit1 当前绑定是否为多纹理颜色调制纹理（Forge CloudRenderer 的 1x1
+// COLOR_TEX；lightmap 是 16x16）。为真且 unit1 启用、无 UV1/常量 lightmap
+// 时，shader 以模式 3 采样 unit1 乘进片元色。
+static bool fp_bound_texture1_color_tex = false;
 // unit0 绑定是否由 glBindTexture 包装器可靠维护。为真时绘制路径不再向驱动
 // 查询 GL_TEXTURE_BINDING_2D（每字形 2 次同步查询，F3 文字路径的主要开销）。
 static bool fp_bound_texture_valid = false;
@@ -597,6 +607,8 @@ static bool fp_light_tint = false;
 typedef struct {
     GLuint texture;
     bool single_channel;
+    GLint width;
+    GLint height;
     uint32_t epoch;
     const void* ctx;             // 建立缓存的 context_t*，防跨 context 误用
 } fp_texfmt_entry_t;
@@ -1600,6 +1612,7 @@ void fp_init(void) {
     fp_texture_enabled[0] = fp_texture_enabled[1] = fp_texture_enabled[2] = false;
     fp_bound_texture = 0;
     fp_bound_texture1 = 0;
+    fp_bound_texture1_color_tex = false;
     fp_bound_texture_valid = false;
     fp_batch_active = false;
     for(int i = 0; i < FP_TEXENV_UNITS; i++) {
@@ -2110,39 +2123,61 @@ void fp_set_blend_func_separate(GLenum sfactorRGB, GLenum dfactorRGB,
 // 现在 unit0 的绑定由 glBindTexture 包装器用 CPU 维护（fp_notify_texture_bind_tex），
 // 这里的查询只作为兜底：活动单元切回 unit0、显示列表批量回放等防御性入口。
 
-// 纹理格式缓存查询：命中返回 true 并写出是否单通道
-static bool fp_texfmt_lookup(GLuint tex, bool* single) {
+// 纹理格式/尺寸缓存查询：命中返回 true 并写出是否单通道与尺寸
+static bool fp_texfmt_lookup(GLuint tex, bool* single, GLint* width, GLint* height) {
     if(!current_context) return false;
     unsigned idx = (unsigned)(tex * 2654435761u) & (FP_TEXFMT_CACHE_SIZE - 1);
     fp_texfmt_entry_t* e = &fp_texfmt_cache[idx];
     if(e->texture == tex && e->epoch == fp_texfmt_epoch &&
        e->ctx == (const void*)current_context) {
         *single = e->single_channel;
+        if(width) *width = e->width;
+        if(height) *height = e->height;
         return true;
     }
     return false;
 }
 
 // 纹理格式缓存写入（直接映射槽，冲突时覆盖，最坏只是多一次驱动查询）
-static void fp_texfmt_store(GLuint tex, bool single) {
+static void fp_texfmt_store(GLuint tex, bool single, GLint width, GLint height) {
     if(!current_context) return;
     unsigned idx = (unsigned)(tex * 2654435761u) & (FP_TEXFMT_CACHE_SIZE - 1);
     fp_texfmt_entry_t* e = &fp_texfmt_cache[idx];
     e->texture = tex;
     e->single_channel = single;
+    e->width = width;
+    e->height = height;
     e->epoch = fp_texfmt_epoch;
     e->ctx = (const void*)current_context;
 }
 
-// 解析纹理是否单通道（R8/RED/R16F/R32F）：缓存未命中才查询驱动
-static bool fp_texfmt_resolve(GLuint tex) {
-    bool single = false;
-    if(fp_texfmt_lookup(tex, &single)) return single;
+// 解析纹理是否单通道及尺寸（当前活动单元绑定的纹理）：缓存未命中才查询驱动
+static void fp_texfmt_resolve_full(GLuint tex, bool* single, GLint* width, GLint* height) {
+    bool s = false;
+    GLint w = 0, h = 0;
+    if(fp_texfmt_lookup(tex, &s, &w, &h)) {
+        if(single) *single = s;
+        if(width) *width = w;
+        if(height) *height = h;
+        return;
+    }
     GLint fmt = 0;
     es3_functions.glGetTexLevelParameteriv(GL_TEXTURE_2D, 0,
                                            GL_TEXTURE_INTERNAL_FORMAT, &fmt);
-    single = (fmt == GL_R8 || fmt == GL_RED || fmt == GL_R16F || fmt == GL_R32F);
-    fp_texfmt_store(tex, single);
+    es3_functions.glGetTexLevelParameteriv(GL_TEXTURE_2D, 0,
+                                           GL_TEXTURE_WIDTH, &w);
+    es3_functions.glGetTexLevelParameteriv(GL_TEXTURE_2D, 0,
+                                           GL_TEXTURE_HEIGHT, &h);
+    s = (fmt == GL_R8 || fmt == GL_RED || fmt == GL_R16F || fmt == GL_R32F);
+    fp_texfmt_store(tex, s, w, h);
+    if(single) *single = s;
+    if(width) *width = w;
+    if(height) *height = h;
+}
+
+static bool fp_texfmt_resolve(GLuint tex) {
+    bool single = false;
+    fp_texfmt_resolve_full(tex, &single, NULL, NULL);
     return single;
 }
 
@@ -2185,8 +2220,15 @@ void fp_notify_texture_bind_tex(GLuint texture) {
         fp_bound_single_channel = (texture != 0) && fp_texfmt_resolve(texture);
         fp_bound_texture_valid = true;
     } else if(fp_active_texture == GL_TEXTURE1) {
-        // 光照贴图单元（MC 每帧 updateLightmap 绑定 lightmap 纹理）
+        // 光照贴图单元（MC 每帧 updateLightmap 绑定 lightmap 纹理）；
+        // Forge CloudRenderer 也会临时把 1x1 COLOR_TEX 绑到这里做云色调制。
         fp_bound_texture1 = texture;
+        fp_bound_texture1_color_tex = false;
+        if(texture != 0) {
+            GLint w = 0, h = 0;
+            fp_texfmt_resolve_full(texture, NULL, &w, &h);
+            fp_bound_texture1_color_tex = (w == 1 && h == 1);
+        }
     }
 }
 
@@ -2301,7 +2343,8 @@ static void fp_set_default_uniforms(void) {
         if(fp_alpharef_loc >= 0) es3_functions.glUniform1f(fp_alpharef_loc, alpha_ref);
         fp_last_alpharef = alpha_ref;
     }
-    // 昼夜亮度开关：0=关，1=顶点 UV1（方块），2=常量 UV（实体/掉落物）。
+    // 昼夜亮度开关：0=关，1=顶点 UV1（方块），2=常量 UV（实体/掉落物），
+    // 3=unit1 颜色调制纹理（Forge CloudRenderer 的 1x1 COLOR_TEX）。
     // fp_client_uv1_active 由 fp_prepare_client_arrays 按顶点数据实际布局
     // 设置；fp_lightmap_const_active 由 DL 回放（实体段）按最近方块亮度设置。
     // MathCode: 2026-08-11 掉落物闪烁根因修复——不再依赖 fp_texture_enabled[1]：
@@ -2316,6 +2359,9 @@ static void fp_set_default_uniforms(void) {
         uselightmap = 1;
     } else if(fp_lightmap_const_active && fp_bound_texture1 != 0) {
         uselightmap = 2;
+    } else if(fp_texture_enabled[1] && fp_bound_texture1 != 0 &&
+              fp_bound_texture1_color_tex) {
+        uselightmap = 3;
     }
     if(!fp_uniforms_initialized || fp_last_uselightmap != uselightmap) {
         if(fp_uselightmap_loc >= 0) es3_functions.glUniform1i(fp_uselightmap_loc, uselightmap);
@@ -3130,106 +3176,6 @@ bool fp_prepare_client_arrays(GLsizei count) {
     }
     // attribute 启用情况影响 uUseColor，这里重设 uniforms（bind 先于 prepare）
     fp_set_default_uniforms();
-    // [CLD] 临时探针：定位夜间云亮白——记录 fancy cloud 顶点色与最终 uniform/GL 真值。
-    {
-        bool looks_cloud = (fp_client_vertex_abo == 0 && fp_client_vertex_enabled &&
-                            fp_client_vertex_size == 3 && fp_client_vertex_type == GL_FLOAT &&
-                            fp_client_vertex_stride == 28 && fp_client_vertex_ptr &&
-                            fp_client_color_enabled && fp_client_color_size == 4 &&
-                            fp_client_color_type == GL_UNSIGNED_BYTE && coloff == 20 &&
-                            fp_client_color_ptr &&
-                            fp_client_texcoord_enabled && fp_client_texcoord_size == 2 &&
-                            fp_client_texcoord_type == GL_FLOAT && u0off == 12 &&
-                            fp_client_texcoord_ptr && normaloff == 24 &&
-                            count >= 4 && (count & 3) == 0);
-        if(looks_cloud) {
-            const uint8_t* vp = (const uint8_t*)fp_client_vertex_ptr;
-            const uint8_t* cp = vp + coloff;
-            static unsigned cld_cnt = 0;
-            static unsigned cld_state = 0;
-            static int cld_last_cnt = -1;
-            static bool cld_init = false;
-            unsigned state = ((unsigned)cp[0] << 24) | ((unsigned)cp[1] << 16) |
-                             ((unsigned)cp[2] << 8) | (unsigned)cp[3];
-            state ^= (unsigned)(fp_client_color_active ? 1u : 0u) << 1;
-            state ^= (unsigned)(fp_last_usecolor & 1) << 2;
-            state ^= (unsigned)(fp_last_usetex & 1) << 3;
-            state ^= (unsigned)(fp_bound_texture & 0xff) << 4;
-            state ^= (unsigned)(fp_texture_enabled[0] ? 1u : 0u) << 12;
-            state ^= (unsigned)(current_context ? (current_context->program & 0xff) : 0) << 13;
-            state ^= (unsigned)(fp_lightmap_const_active ? 1u : 0u) << 21;
-            if(!cld_init || cld_cnt < 40 || state != cld_state || (int)count != cld_last_cnt) {
-                cld_init = true;
-                cld_state = state;
-                cld_last_cnt = (int)count;
-                if(cld_cnt < 200) {
-                    cld_cnt++;
-                    GLint gl_usecolor = -1, gl_usetex = -1, realtex = 0;
-                    GLint gl_lighttint = -1, gl_uselightmap = -1;
-                    GLfloat gl_color[4] = {0, 0, 0, 0};
-                    GLfloat gl_lightcolor[4] = {0, 0, 0, 0};
-                    if(fp_usecolor_loc >= 0)
-                        es3_functions.glGetUniformiv(fp_program, fp_usecolor_loc, &gl_usecolor);
-                    if(fp_usetex_loc >= 0)
-                        es3_functions.glGetUniformiv(fp_program, fp_usetex_loc, &gl_usetex);
-                    if(fp_color_loc >= 0)
-                        es3_functions.glGetUniformfv(fp_program, fp_color_loc, gl_color);
-                    if(fp_lighttint_loc >= 0)
-                        es3_functions.glGetUniformiv(fp_program, fp_lighttint_loc, &gl_lighttint);
-                    if(fp_lightcolor_loc >= 0)
-                        es3_functions.glGetUniformfv(fp_program, fp_lightcolor_loc, gl_lightcolor);
-                    if(fp_uselightmap_loc >= 0)
-                        es3_functions.glGetUniformiv(fp_program, fp_uselightmap_loc, &gl_uselightmap);
-                    es3_functions.glGetIntegerv(GL_TEXTURE_BINDING_2D, &realtex);
-                    float pos0[3] = {0, 0, 0}, uv0[2] = {0, 0};
-                    memcpy(pos0, vp, sizeof(pos0));
-                    memcpy(uv0, vp + u0off, sizeof(uv0));
-                    LTW_ERROR_PRINTF("[CLD] n=%u cnt=%d c0=[%02x %02x %02x %02x] "
-                                     "pos=[%.2f %.2f %.2f] uv=[%.3f %.3f] "
-                                     "colact=%d usecolor=%d(gl %d) usetex=%d(gl %d) "
-                                     "uColor=[%.2f %.2f %.2f %.2f](gl %.2f %.2f %.2f %.2f) "
-                                     "lighttint=%d(gl %d) lightcol=[%.2f %.2f %.2f %.2f](gl %.2f %.2f %.2f %.2f) "
-                                     "texenv1=(mode=0x%x comb=0x%x s0=0x%x s2=0x%x op2=0x%x) "
-                                     "uselm=%d(gl %d) "
-                                     "tex0=%u real=%u en0=%d act=0x%x prog=%u ctxprog=%u "
-                                     "abo(v/c/t/n)=%d/%d/%d/%d ntouch=%d uv1act=%d lmconst=%d "
-                                     "vao=%u appvao=%u savedvao=%u",
-                                     cld_cnt, (int)count,
-                                     cp[0], cp[1], cp[2], cp[3],
-                                     pos0[0], pos0[1], pos0[2], uv0[0], uv0[1],
-                                     fp_client_color_active ? 1 : 0,
-                                     fp_last_usecolor, (int)gl_usecolor,
-                                     fp_last_usetex, (int)gl_usetex,
-                                     fp_last_color[0], fp_last_color[1],
-                                     fp_last_color[2], fp_last_color[3],
-                                     gl_color[0], gl_color[1], gl_color[2], gl_color[3],
-                                     fp_light_tint ? 1 : 0, (int)gl_lighttint,
-                                     fp_texenv_state[1].color[0], fp_texenv_state[1].color[1],
-                                     fp_texenv_state[1].color[2], fp_texenv_state[1].color[3],
-                                     gl_lightcolor[0], gl_lightcolor[1],
-                                     gl_lightcolor[2], gl_lightcolor[3],
-                                     (unsigned)fp_texenv_state[1].env_mode,
-                                     (unsigned)fp_texenv_state[1].combine_rgb,
-                                     (unsigned)fp_texenv_state[1].src0_rgb,
-                                     (unsigned)fp_texenv_state[1].src2_rgb,
-                                     (unsigned)fp_texenv_state[1].operand2_rgb,
-                                     fp_last_uselightmap, (int)gl_uselightmap,
-                                     fp_bound_texture, (unsigned)realtex,
-                                     fp_texture_enabled[0] ? 1 : 0,
-                                     (unsigned)fp_active_texture,
-                                     (unsigned)fp_program,
-                                     current_context ? (unsigned)current_context->program : 0u,
-                                     fp_client_vertex_abo, fp_client_color_abo,
-                                     fp_client_texcoord_abo, fp_client_normal_abo,
-                                     normal_touched ? 1 : 0,
-                                     fp_client_uv1_active ? 1 : 0,
-                                     fp_lightmap_const_active ? 1 : 0,
-                                     (unsigned)fp_vao, (unsigned)fp_app_vao,
-                                     (unsigned)fp_saved_vao);
-                }
-            }
-        }
-    }
     // 只在本次绘制生效：后续绘制重新判定，避免 uNoFarClip 泄漏
     fp_draw_nofarclip = false;
     // MathCode 2026-12-18 [LMT] 纹理绑定真值探针：大绘制（区块/水/实体段）
