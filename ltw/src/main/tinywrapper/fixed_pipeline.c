@@ -3130,6 +3130,84 @@ bool fp_prepare_client_arrays(GLsizei count) {
     }
     // attribute 启用情况影响 uUseColor，这里重设 uniforms（bind 先于 prepare）
     fp_set_default_uniforms();
+    // [CLD] 临时探针：定位夜间云亮白——记录 fancy cloud 顶点色与最终 uniform/GL 真值。
+    {
+        bool looks_cloud = (fp_client_vertex_abo == 0 && fp_client_vertex_enabled &&
+                            fp_client_vertex_size == 3 && fp_client_vertex_type == GL_FLOAT &&
+                            fp_client_vertex_stride == 28 && fp_client_vertex_ptr &&
+                            fp_client_color_enabled && fp_client_color_size == 4 &&
+                            fp_client_color_type == GL_UNSIGNED_BYTE && coloff == 20 &&
+                            fp_client_color_ptr &&
+                            fp_client_texcoord_enabled && fp_client_texcoord_size == 2 &&
+                            fp_client_texcoord_type == GL_FLOAT && u0off == 12 &&
+                            fp_client_texcoord_ptr && normaloff == 24 &&
+                            count >= 4 && (count & 3) == 0);
+        if(looks_cloud) {
+            const uint8_t* vp = (const uint8_t*)fp_client_vertex_ptr;
+            const uint8_t* cp = vp + coloff;
+            static unsigned cld_cnt = 0;
+            static unsigned cld_state = 0;
+            static int cld_last_cnt = -1;
+            static bool cld_init = false;
+            unsigned state = ((unsigned)cp[0] << 24) | ((unsigned)cp[1] << 16) |
+                             ((unsigned)cp[2] << 8) | (unsigned)cp[3];
+            state ^= (unsigned)(fp_client_color_active ? 1u : 0u) << 1;
+            state ^= (unsigned)(fp_last_usecolor & 1) << 2;
+            state ^= (unsigned)(fp_last_usetex & 1) << 3;
+            state ^= (unsigned)(fp_bound_texture & 0xff) << 4;
+            state ^= (unsigned)(fp_texture_enabled[0] ? 1u : 0u) << 12;
+            state ^= (unsigned)(current_context ? (current_context->program & 0xff) : 0) << 13;
+            state ^= (unsigned)(fp_lightmap_const_active ? 1u : 0u) << 21;
+            if(!cld_init || cld_cnt < 40 || state != cld_state || (int)count != cld_last_cnt) {
+                cld_init = true;
+                cld_state = state;
+                cld_last_cnt = (int)count;
+                if(cld_cnt < 200) {
+                    cld_cnt++;
+                    GLint gl_usecolor = -1, gl_usetex = -1, realtex = 0;
+                    GLfloat gl_color[4] = {0, 0, 0, 0};
+                    if(fp_usecolor_loc >= 0)
+                        es3_functions.glGetUniformiv(fp_program, fp_usecolor_loc, &gl_usecolor);
+                    if(fp_usetex_loc >= 0)
+                        es3_functions.glGetUniformiv(fp_program, fp_usetex_loc, &gl_usetex);
+                    if(fp_color_loc >= 0)
+                        es3_functions.glGetUniformfv(fp_program, fp_color_loc, gl_color);
+                    es3_functions.glGetIntegerv(GL_TEXTURE_BINDING_2D, &realtex);
+                    float pos0[3] = {0, 0, 0}, uv0[2] = {0, 0};
+                    memcpy(pos0, vp, sizeof(pos0));
+                    memcpy(uv0, vp + u0off, sizeof(uv0));
+                    LTW_ERROR_PRINTF("[CLD] n=%u cnt=%d c0=[%02x %02x %02x %02x] "
+                                     "pos=[%.2f %.2f %.2f] uv=[%.3f %.3f] "
+                                     "colact=%d usecolor=%d(gl %d) usetex=%d(gl %d) "
+                                     "uColor=[%.2f %.2f %.2f %.2f](gl %.2f %.2f %.2f %.2f) "
+                                     "tex0=%u real=%u en0=%d act=0x%x prog=%u ctxprog=%u "
+                                     "abo(v/c/t/n)=%d/%d/%d/%d ntouch=%d uv1act=%d lmconst=%d "
+                                     "vao=%u appvao=%u savedvao=%u",
+                                     cld_cnt, (int)count,
+                                     cp[0], cp[1], cp[2], cp[3],
+                                     pos0[0], pos0[1], pos0[2], uv0[0], uv0[1],
+                                     fp_client_color_active ? 1 : 0,
+                                     fp_last_usecolor, (int)gl_usecolor,
+                                     fp_last_usetex, (int)gl_usetex,
+                                     fp_last_color[0], fp_last_color[1],
+                                     fp_last_color[2], fp_last_color[3],
+                                     gl_color[0], gl_color[1], gl_color[2], gl_color[3],
+                                     fp_bound_texture, (unsigned)realtex,
+                                     fp_texture_enabled[0] ? 1 : 0,
+                                     (unsigned)fp_active_texture,
+                                     (unsigned)fp_program,
+                                     current_context ? (unsigned)current_context->program : 0u,
+                                     fp_client_vertex_abo, fp_client_color_abo,
+                                     fp_client_texcoord_abo, fp_client_normal_abo,
+                                     normal_touched ? 1 : 0,
+                                     fp_client_uv1_active ? 1 : 0,
+                                     fp_lightmap_const_active ? 1 : 0,
+                                     (unsigned)fp_vao, (unsigned)fp_app_vao,
+                                     (unsigned)fp_saved_vao);
+                }
+            }
+        }
+    }
     // 只在本次绘制生效：后续绘制重新判定，避免 uNoFarClip 泄漏
     fp_draw_nofarclip = false;
     // MathCode 2026-12-18 [LMT] 纹理绑定真值探针：大绘制（区块/水/实体段）
