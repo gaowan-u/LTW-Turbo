@@ -7,88 +7,87 @@
 /**
  * 文件功能：glMultiDrawArrays/glMultiDrawElements 兼容实现。
  *
- * 过滤空绘制调用，逐个分发到单绘制路径（含 QUADS 展开与固定管线接管），
- * 避免把多绘制直接丢给 GLES（GLES 无对应入口）。
+ * 过滤空绘制调用，逐个分发到主绘制入口（含显示列表录制、QUADS 展开、
+ * 固定管线接管），避免把多绘制直接丢给 GLES（GLES 无对应入口）。
  */
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <proc.h>
 #include <egl.h>
+#include "GL/gl.h"
 #include "basevertex.h"
 #include "debug.h"
-#include "quads.h"
+#include "fixed_pipeline.h"
+
 void glMultiDrawArrays( GLenum mode, GLint *first, GLsizei *count, GLsizei primcount )
 {
-    // 优化：跳过空绘制调用
     if(!current_context || primcount <= 0) return;
+    if(!first || !count) return;
 
-    // 统计非空绘制调用数量
-    GLsizei valid_count = 0;
-    for (int i = 0; i < primcount; i++) {
-        if (count[i] > 0) valid_count++;
-    }
-
-    // 如果所有绘制都是空的，直接返回
-    if (valid_count == 0) return;
-
-    // 优化：如果只有一个有效绘制，直接调用 glDrawArrays
-    if (valid_count == 1) {
-        for (int i = 0; i < primcount; i++) {
-            if (count[i] > 0) {
-                if(!ltw_quads_draw_arrays(mode, first[i], count[i]))
-                    current_context->fast_gl.glDrawArrays(mode, first[i], count[i]);
-                return;
-            }
-        }
-    }
-
-    // 多个绘制调用：逐个执行（保持原有逻辑）
-    for (int i = 0; i < primcount; i++) {
+    for (GLsizei i = 0; i < primcount; i++) {
         if (count[i] > 0) {
-            if(!ltw_quads_draw_arrays(mode, first[i], count[i]))
-                current_context->fast_gl.glDrawArrays(mode, first[i], count[i]);
+            // 走主 glDrawArrays：保留 DL 录制、QUADS 展开与固定管线接管。
+            glDrawArrays(mode, first[i], count[i]);
         }
     }
 }
 
 void glMultiDrawElements( GLenum mode, GLsizei *count, GLenum type, const void * const *indices, GLsizei primcount )
 {
-    if(!current_context) return;
-    if(primcount <= 0) return;
+    if(!current_context || primcount <= 0) return;
+    if(!count || !indices) return;
+    // 先冲刷挂起的即时模式批次，避免在改写 COPY_WRITE/EAB 绑定后才插入旧批次。
+    fp_flush_immediate_batch();
 
-    GLint elementbuffer;
-    current_context->fast_gl.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &elementbuffer);
-    current_context->fast_gl.glBindBuffer(GL_COPY_WRITE_BUFFER, current_context->multidraw_element_buffer);
-
-    GLsizei total = 0, typebytes = type_bytes(type);
+    GLint typebytes = type_bytes(type);
     if(typebytes <= 0) {
         LTW_ERROR_PRINTF("LTW: unsupported type for multidraw");
         return;
     }
 
-    // 第一遍：计算总大小
+    GLint elementbuffer = 0;
+    current_context->fast_gl.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &elementbuffer);
+
+    // 第一遍：校验每个子绘制并计算总元素数（用 size_t 防溢出）。
+    size_t total = 0;
     for (GLsizei i = 0; i < primcount; i++) {
-        total += count[i];
+        if (count[i] < 0) {
+            LTW_ERROR_PRINTF("LTW: negative count in multidraw at %d", (int)i);
+            return;
+        }
+        if (count[i] == 0) continue;
+        if (elementbuffer == 0 && !indices[i]) {
+            LTW_ERROR_PRINTF("LTW: NULL indices pointer in multidraw at %d", (int)i);
+            return;
+        }
+        if ((size_t)count[i] > (size_t)INT_MAX - total) {
+            LTW_ERROR_PRINTF("LTW: multidraw size overflow");
+            return;
+        }
+        total += (size_t)count[i];
     }
-    // 检查整数溢出
-    if(total > INT_MAX / typebytes) {
-        LTW_ERROR_PRINTF("LTW: multidraw size overflow");
+    if (total == 0) return;
+
+    const size_t max_buffer_size = 16u * 1024u * 1024u;
+    if (total > max_buffer_size / (size_t)typebytes) {
+        LTW_ERROR_PRINTF("LTW: multidraw buffer size too large");
         return;
     }
-    GLsizei needed_size = total * typebytes;
+    size_t needed_size = total * (size_t)typebytes;
+
+    // 保存调用方 COPY_WRITE 绑定，所有路径结束时无条件恢复。
+    GLint old_copy_write = 0;
+    current_context->fast_gl.glGetIntegerv(GL_COPY_WRITE_BUFFER_BINDING, &old_copy_write);
+    current_context->fast_gl.glBindBuffer(GL_COPY_WRITE_BUFFER, current_context->multidraw_element_buffer);
 
     // 环形缓冲区逻辑：检查是否需要扩容
-    if(needed_size > current_context->multidraw_buffer_size) {
+    if(needed_size > (size_t)current_context->multidraw_buffer_size) {
         // 扩容到2倍或足够大小，但不超过 16MB
-        GLsizei new_size = needed_size * 2;
-        const GLsizei MAX_MULTIDRAW_BUFFER_SIZE = 16 * 1024 * 1024; // 16MB
-        if(new_size > MAX_MULTIDRAW_BUFFER_SIZE) {
-            new_size = needed_size;
-            if(new_size > MAX_MULTIDRAW_BUFFER_SIZE) {
-                LTW_ERROR_PRINTF("LTW: multidraw buffer size too large: %d", new_size);
-                return;
-            }
-        }
-        current_context->fast_gl.glBufferData(GL_COPY_WRITE_BUFFER, new_size, NULL, GL_STREAM_DRAW);
-        current_context->multidraw_buffer_size = new_size;
+        size_t new_size = needed_size * 2;
+        if(new_size > max_buffer_size) new_size = needed_size;
+        current_context->fast_gl.glBufferData(GL_COPY_WRITE_BUFFER, (GLsizeiptr)new_size, NULL, GL_STREAM_DRAW);
+        current_context->multidraw_buffer_size = (GLsizei)new_size;
         // 重置环形缓冲区
         current_context->multidraw_ring_head = 0;
         current_context->multidraw_ring_tail = 0;
@@ -97,9 +96,14 @@ void glMultiDrawElements( GLenum mode, GLsizei *count, GLenum type, const void *
         // 检查环形缓冲区是否有足够空间
         size_t available_space;
         if(!current_context->multidraw_ring_wrapped) {
-            available_space = current_context->multidraw_buffer_size - current_context->multidraw_ring_head;
+            available_space = (size_t)current_context->multidraw_buffer_size -
+                              current_context->multidraw_ring_head;
         } else {
-            available_space = current_context->multidraw_ring_tail - current_context->multidraw_ring_head;
+            available_space = current_context->multidraw_ring_tail >
+                                      current_context->multidraw_ring_head
+                                  ? current_context->multidraw_ring_tail -
+                                        current_context->multidraw_ring_head
+                                  : 0;
         }
 
         if(needed_size > available_space) {
@@ -115,34 +119,36 @@ void glMultiDrawElements( GLenum mode, GLsizei *count, GLenum type, const void *
     // 优化：根据数据源选择最佳填充策略
     if(elementbuffer != 0) {
         // 使用 glCopyBufferSubData 进行批量复制（GPU间传输，更快）
-        GLsizei offset = 0;
+        size_t offset = 0;
         for (GLsizei i = 0; i < primcount; i++) {
             GLsizei icount = count[i];
-            if(icount == 0) continue;
-            icount *= typebytes;
+            if(icount <= 0) continue;
+            size_t ibytes = (size_t)icount * (size_t)typebytes;
             current_context->fast_gl.glCopyBufferSubData(GL_ELEMENT_ARRAY_BUFFER,
                                                          GL_COPY_WRITE_BUFFER,
                                                          (GLintptr)indices[i],
-                                                         write_offset + offset, icount);
-            offset += icount;
+                                                         (GLintptr)(write_offset + offset),
+                                                         (GLsizeiptr)ibytes);
+            offset += ibytes;
         }
     } else {
         // CPU数据：使用 glBufferSubData（一次性分配后批量填充）
-        GLsizei offset = 0;
+        size_t offset = 0;
         for (GLsizei i = 0; i < primcount; i++) {
             GLsizei icount = count[i];
-            if(icount == 0) continue;
-            icount *= typebytes;
+            if(icount <= 0) continue;
+            size_t ibytes = (size_t)icount * (size_t)typebytes;
             current_context->fast_gl.glBufferSubData(GL_COPY_WRITE_BUFFER,
-                                                     write_offset + offset, icount,
+                                                     (GLintptr)(write_offset + offset),
+                                                     (GLsizeiptr)ibytes,
                                                      indices[i]);
-            offset += icount;
+            offset += ibytes;
         }
     }
 
     // 更新环形缓冲区头部
     current_context->multidraw_ring_head += needed_size;
-    if(current_context->multidraw_ring_head >= current_context->multidraw_buffer_size) {
+    if(current_context->multidraw_ring_head >= (size_t)current_context->multidraw_buffer_size) {
         current_context->multidraw_ring_head = 0;
         current_context->multidraw_ring_wrapped = true;
     }
@@ -150,13 +156,11 @@ void glMultiDrawElements( GLenum mode, GLsizei *count, GLenum type, const void *
         current_context->multidraw_ring_tail = current_context->multidraw_ring_head;
     }
 
-    // 绑定并绘制
+    // 绑定并走主 glDrawElements（QUADS/固定管线/DL 均走统一路径）
     current_context->fast_gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, current_context->multidraw_element_buffer);
-    if(!ltw_quads_draw_elements(mode, total, type, (const void*)write_offset))
-        current_context->fast_gl.glDrawElements(mode, total, type, (const void*)write_offset);
+    glDrawElements(mode, (GLsizei)total, type, (const void*)write_offset);
 
-    // 恢复原始绑定
-    if(elementbuffer != 0) {
-        current_context->fast_gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elementbuffer);
-    }
+    // 恢复原始绑定（原值为 0 时也必须恢复，避免内部 EAB 泄漏）
+    current_context->fast_gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)elementbuffer);
+    current_context->fast_gl.glBindBuffer(GL_COPY_WRITE_BUFFER, (GLuint)old_copy_write);
 }

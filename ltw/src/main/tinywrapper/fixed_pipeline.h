@@ -108,6 +108,8 @@ void fp_normal3fv(const GLfloat* v);
 void fp_vertex_pointer(GLint size, GLenum type, GLsizei stride, const void* pointer);
 void fp_texcoord_pointer(GLint size, GLenum type, GLsizei stride, const void* pointer);
 void fp_note_vbo_upload(GLuint abo, GLintptr offset, GLsizeiptr size, const void* data);
+// 缓冲内容被替换/删除时使 CPU 上传缓存失效（避免 UV1 快照解引用旧指针）
+void fp_invalidate_vbo_upload(GLuint abo);
 extern bool ltw_lightmap_trace;
 extern bool ltw_tex_trace;
 unsigned fp_tex_trace_seq(void);
@@ -136,6 +138,8 @@ void fp_set_client_active_texture(GLenum unit);
 
 // 纹理状态
 void fp_set_texture_enabled(bool enabled);
+// 显示列表回放专用：按录制时的活动单元写 GL_TEXTURE_2D 启用状态。
+void fp_set_texture_enabled_unit(GLenum unit, bool enabled);
 // 显示列表回放专用：TEXTURE_ENABLE op 固定写入 unit0 的 GL_TEXTURE_2D 状态。
 void fp_set_unit0_texture_enabled(bool enabled);
 void fp_set_active_texture(GLuint unit);

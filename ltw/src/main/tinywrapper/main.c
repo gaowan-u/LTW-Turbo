@@ -82,6 +82,9 @@ void *glMapBuffer(GLenum target, GLenum access) {
         es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eab);
         if(eab != 0) ltw_ebo_shadow_invalidate((GLuint)eab);
     }
+    if(target == GL_ARRAY_BUFFER && (access_range & GL_MAP_WRITE_BIT)) {
+        fp_invalidate_vbo_upload((GLuint)current_context->bound_buffers[0]);
+    }
     es3_functions.glGetBufferParameteriv(target, GL_BUFFER_SIZE, &length);
     return es3_functions.glMapBufferRange(target, 0, length, access_range);
 }
@@ -390,6 +393,9 @@ void glBufferStorage(GLenum target,
     if(target == GL_ELEMENT_ARRAY_BUFFER && data != NULL) {
         ltw_ebo_shadow_upload(target, size, data, 0, true);
     }
+    if(target == GL_ARRAY_BUFFER) {
+        fp_invalidate_vbo_upload((GLuint)current_context->bound_buffers[0]);
+    }
 }
 
 void *glMapBufferRange( 	GLenum target,
@@ -402,6 +408,10 @@ void *glMapBufferRange( 	GLenum target,
         GLint eab = 0;
         es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eab);
         if(eab != 0) ltw_ebo_shadow_invalidate((GLuint)eab);
+    }
+    if(current_context && target == GL_ARRAY_BUFFER &&
+       (access & (GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_INVALIDATE_RANGE_BIT))) {
+        fp_invalidate_vbo_upload((GLuint)current_context->bound_buffers[0]);
     }
     GLvoid* _fp_map_ret = NULL;
     _fp_map_ret = es3_functions.glMapBufferRange(target, offset, length, access);
@@ -645,8 +655,9 @@ void glBufferData(GLenum target, GLsizeiptr size, const void* data, GLenum usage
     es3_functions.glBufferData(target, size, data, usage);
     ltw_ebo_shadow_upload(target, size, data, 0, true);
     // MathCode: MC Tessellator 每帧用 glBufferData 整量上传顶点（data 仍是
-    // 有效 CPU 指针），记录供实体常量 lightmap 快照解引用 UV1
-    if(target == GL_ARRAY_BUFFER && data != NULL) {
+    // 有效 CPU 指针），记录供实体常量 lightmap 快照解引用 UV1；
+    // data==NULL 时使旧缓存失效，避免解引用已被替换的缓冲。
+    if(target == GL_ARRAY_BUFFER) {
         fp_note_vbo_upload((GLuint)current_context->bound_buffers[0], 0, size, data);
     }
 }
@@ -655,15 +666,18 @@ void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void
     es3_functions.glBufferSubData(target, offset, size, data);
     ltw_ebo_shadow_upload(target, size, data, offset, false);
     // MathCode: 记录 ARRAY_BUFFER 上传（data 仍是有效 CPU 指针），
-    // 实体常量 lightmap 快照的 VBO 数据源
+    // 实体常量 lightmap 快照的 VBO 数据源；data==NULL 时失效旧缓存。
     if(target == GL_ARRAY_BUFFER) {
         fp_note_vbo_upload((GLuint)current_context->bound_buffers[0], offset, size, data);
     }
 }
 void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
     if(!current_context) return;
-    for(GLsizei i = 0; i < n; i++) {
-        if(buffers) ltw_ebo_shadow_invalidate(buffers[i]);
+    if(buffers) {
+        for(GLsizei i = 0; i < n; i++) {
+            ltw_ebo_shadow_invalidate(buffers[i]);
+            fp_invalidate_vbo_upload(buffers[i]);
+        }
     }
     es3_functions.glDeleteBuffers(n, buffers);
 }
@@ -787,7 +801,8 @@ void glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint
 void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices) {
     if(!current_context) return;
     fp_flush_immediate_batch();
-    if(fp_dl_capture_client_draw(mode, (GLint)start, count, true, type, indices)) return;
+    // 索引绘制的顶点基址不随 start 平移；DL 捕获按 glDrawElements 语义 first=0。
+    if(fp_dl_capture_client_draw(mode, 0, count, true, type, indices)) return;
     // 与 glDrawElements 走同一套兼容处理：QUADS 展开 + 无 program 时固定管线。
     if(ltw_quads_draw_elements(mode, count, type, indices)) return;
     if(fp_try_draw_elements(mode, count, type, indices)) return;

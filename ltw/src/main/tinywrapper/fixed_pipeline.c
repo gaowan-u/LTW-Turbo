@@ -102,6 +102,7 @@ typedef struct {
     GLint first;
     GLsizei count;
     bool indexed;
+    uint8_t texcoord1_touched; // 录制前本次绘制是否设置过 unit1 客户端指针
     GLenum itype;          // indexed 时有效
     GLuint indices_ebo;    // 录制时的源 EBO（0=客户端索引）
     GLintptr indices_src_off; // 客户端索引: 0；EBO: 字节偏移
@@ -119,6 +120,7 @@ typedef struct {
 
 typedef struct {
     GLuint enabled;        // 0/1
+    GLenum unit;           // 录制时的活动纹理单元
 } dl_texture_enable_payload_t;
 
 typedef struct {
@@ -201,6 +203,7 @@ static bool dl_replay_active = false;
 static bool dl_replay_dirty = true;      // 纹理等状态变化后，绘制前需重设 uniforms
 static bool dl_last_uuse_color = false;  // 上一次缓存绘制实际设置的 uUseColor
 static bool dl_last_gui_shading = false; // 上一次缓存绘制设置的 uGuiLighting
+static bool dl_last_uv1_active = false;  // 上一次缓存绘制设置的 fp_client_uv1_active
 static GLuint dl_current_vao = 0;        // MathCode: 批量回放期间当前绑定的 VAO，
                                          // 连续缓存 op 之间不再切回 fp_vao
 static bool dl_merge_enabled = true;     // MathCode: 实验性整表合并开关（LTW_DL_MERGE）
@@ -215,6 +218,12 @@ static bool dl_saved_texture_valid = false;
 // 回放结束必须恢复，否则该状态泄漏到普通绘制（水/手变白根因候选）。
 static bool dl_saved_texture_enabled = true;
 static bool dl_saved_single_channel = false;
+// 显示列表内的 glBindTexture/glEnable/glDisable 可能作用于 unit1（lightmap/
+// 云颜色纹理），回放结束同样要还原真实绑定与 CPU 跟踪状态。
+static GLint dl_saved_bound_tex1 = 0;
+static bool dl_saved_texture1_enabled = false;
+static bool dl_saved_texture2_enabled = false;
+static bool dl_saved_tex1_color = false;
 
 static void dl_execute_list(GLuint list);
 static void fp_dl_reset_caches(void);
@@ -488,6 +497,21 @@ static GLint fp_client_texcoord_size = 0;
 static GLenum fp_client_texcoord_type = GL_FLOAT;
 static GLsizei fp_client_texcoord_stride = 0;
 static const void* fp_client_texcoord_ptr = NULL;
+static GLint fp_client_texcoord_abo = 0;
+static GLint fp_client_color_abo = 0;
+// 记录各数组设置时的 ARRAY_BUFFER 绑定状态：设置时未绑定 buffer（abo==0）
+// 说明 pointer 是客户端 CPU 指针（GLES 禁止，绘制时需拷贝到 VBO）；
+// 已绑定（abo!=0）说明 pointer 是 VBO 偏移（可直通）。
+// MathCode: 实体常量 lightmap 快照的 VBO 数据源缓存——MC Tessellator 用
+// glBufferSubData 上传交错顶点数据（此刻 data 仍是有效 CPU 指针），记录
+// (abo → data)，unit1 指针设置时（VBO 路径）用指针偏移免费解引用 UV1，
+// 避免每帧 glGetBufferSubData/MapBufferRange 读回 GPU。
+static struct {
+    GLuint abo;
+    GLintptr offset;
+    const void* data;
+    GLsizeiptr size;
+} fp_vbo_upload_cache = {0, 0, NULL, 0};
 // unit1（光照贴图）纹理坐标客户端数组：MC 1.12 方块渲染在 unit1 上提供
 // lightmap 亮度 UV（GL_SHORT，值 0-15），固定管线把它乘进片元色实现昼夜
 // 明暗。以前被忽略导致夜晚像白天（夜视效果）。
@@ -1056,7 +1080,6 @@ static void fp_immediate_push(GLfloat x, GLfloat y, GLfloat z) {
 // 编译默认 shader（懒加载）
 static void fp_ensure_program(void) {
     if(fp_init_done) return;
-    fp_init_done = true;
     if(!current_context) return;
 
     // [SHD] 按 config 生成调试版 fragment shader（0=正常渲染）
@@ -1159,6 +1182,7 @@ static void fp_ensure_program(void) {
 
     es3_functions.glDeleteShader(vs);
     es3_functions.glDeleteShader(fs);
+    fp_init_done = true;
 }
 
 // 绑定 VAO 并同步 CPU 跟踪（替代绘制前的 glGetIntegerv(GL_VERTEX_ARRAY_BINDING)）
@@ -1172,6 +1196,13 @@ static void fp_flush_immediate(void) {
     if(!fp_immediate_active || fp_immediate_count == 0) return;
     fp_ensure_program();
     if(!fp_program) { fp_immediate_count = 0; return; }
+
+    // 即时模式绘制会临时关闭这些一次性绘制标志；绘制后必须恢复，
+    // 否则 DL 回放中的即时模式 op 会清掉同表后续 op 的常量 lightmap/GUI 光照。
+    bool saved_client_uv1_active = fp_client_uv1_active;
+    bool saved_lightmap_const_active = fp_lightmap_const_active;
+    bool saved_gui_item_shading_active = fp_gui_item_shading_active;
+    bool saved_draw_nofarclip = fp_draw_nofarclip;
 
     // unit0 绑定由 glBindTexture 包装器 CPU 维护；只有缓存失效（上下文重建、
     // 防御性入口）才向驱动查询，避免每个字形 2 次同步 glGetIntegerv。
@@ -1266,13 +1297,14 @@ static void fp_flush_immediate(void) {
         es3_functions.glBufferData(GL_ELEMENT_ARRAY_BUFFER,
                                    (GLsizeiptr)fp_submit_index_count * sizeof(uint32_t),
                                    fp_submit_indices, GL_STREAM_DRAW);
-        if(!fp_restart_enabled) {
+        bool restart_was_enabled = fp_restart_enabled;
+        if(!restart_was_enabled) {
             es3_functions.glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
             fp_restart_enabled = true;
         }
         es3_functions.glDrawElements(fp_immediate_mode, fp_submit_index_count,
                                      GL_UNSIGNED_INT, NULL);
-        if(fp_restart_enabled) {
+        if(!restart_was_enabled) {
             es3_functions.glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
             fp_restart_enabled = false;
         }
@@ -1293,6 +1325,12 @@ static void fp_flush_immediate(void) {
         es3_functions.glUseProgram((GLuint)old_program);
         if(current_context) current_context->program = (GLuint)old_program;
     }
+
+    // 恢复即时模式绘制前的一次性绘制状态（DL 回放中尤其重要）
+    fp_client_uv1_active = saved_client_uv1_active;
+    fp_lightmap_const_active = saved_lightmap_const_active;
+    fp_gui_item_shading_active = saved_gui_item_shading_active;
+    fp_draw_nofarclip = saved_draw_nofarclip;
 
     // 即时模式路径定制过 uniforms（uUseColor 等），批量回放中的
     // 后续缓存绘制需重设 uniforms，避免沿用即时模式的设置
@@ -1579,8 +1617,27 @@ void fp_init(void) {
     fp_current_texcoord[0] = fp_current_texcoord[1] = 0.0f;
     fp_current_texcoord[2] = 0.0f; fp_current_texcoord[3] = 1.0f;
     fp_client_vertex_enabled = fp_client_texcoord_enabled = fp_client_color_enabled = fp_client_normal_enabled = false;
-    fp_client_normal_touched = false;
+    fp_client_vertex_size = 0;
+    fp_client_vertex_type = GL_FLOAT;
+    fp_client_vertex_stride = 0;
+    fp_client_vertex_ptr = NULL;
+    fp_client_vertex_abo = 0;
+    fp_client_texcoord_size = 0;
+    fp_client_texcoord_type = GL_FLOAT;
+    fp_client_texcoord_stride = 0;
+    fp_client_texcoord_ptr = NULL;
+    fp_client_texcoord_abo = 0;
+    fp_client_color_size = 0;
+    fp_client_color_type = GL_FLOAT;
+    fp_client_color_stride = 0;
+    fp_client_color_ptr = NULL;
+    fp_client_color_abo = 0;
+    fp_client_color_active = false;
+    fp_client_normal_type = GL_FLOAT;
+    fp_client_normal_stride = 0;
+    fp_client_normal_ptr = NULL;
     fp_client_normal_abo = 0;
+    fp_client_normal_touched = false;
     fp_client_texcoord1_enabled = false;
     fp_client_texcoord1_size = 0;
     fp_client_texcoord1_type = GL_FLOAT;
@@ -1590,8 +1647,30 @@ void fp_init(void) {
     fp_client_texcoord1_touched = false;
     fp_client_uv1_active = false;
     fp_lightmap_const_active = false;
+    fp_const_from_draw = false;
+    fp_draw_nofarclip = false;
+    fp_tex_probe_pending = false;
     fp_last_lightmap_uv_valid = false;
     fp_last_lightmap_uv_snap[0] = fp_last_lightmap_uv_snap[1] = 0.0f;
+    // 实体常量 lightmap 的 VBO 上传缓存随旧 context 的缓冲一起失效
+    fp_vbo_upload_cache.abo = 0;
+    fp_vbo_upload_cache.offset = 0;
+    fp_vbo_upload_cache.data = NULL;
+    fp_vbo_upload_cache.size = 0;
+    // lightmap 跨 context/跨帧镜像全部回到初始状态
+    fp_multi_lm_valid = false;
+    fp_multi_lm_uv[0] = fp_multi_lm_uv[1] = 0.0f;
+    fp_cur_lm_valid = false;
+    fp_cur_lm_uv[0] = fp_cur_lm_uv[1] = 0.0f;
+    fp_gui_lm_valid = true;
+    fp_gui_lm_uv[0] = fp_gui_lm_uv[1] = 240.0f;
+    // 固定管线雾状态
+    fp_fog_color[0] = fp_fog_color[1] = fp_fog_color[2] = fp_fog_color[3] = 0.0f;
+    fp_fog_density = 1.0f;
+    fp_fog_start = 0.0f;
+    fp_fog_end = 1.0f;
+    fp_fog_mode = 0x2601; // GL_LINEAR
+    fp_fog_scale = 1.0f;
     // MathCode: 探针开关优先级 = LTW_LIGHTMAP_TRACE 环境变量 > 共享配置 lightmapTrace > 默认关。
     if(getenv("LTW_LIGHTMAP_TRACE")) {
         ltw_lightmap_trace = env_istrue("LTW_LIGHTMAP_TRACE");
@@ -1848,12 +1927,6 @@ void fp_normal3f(GLfloat x, GLfloat y, GLfloat z) { (void)x; (void)y; (void)z; /
 void fp_normal3fv(const GLfloat* v) { if(v) fp_normal3f(v[0], v[1], v[2]); }
 
 // ---- 客户端数组 ----
-// 记录各数组设置时的 ARRAY_BUFFER 绑定状态：设置时未绑定 buffer（abo==0）
-// 说明 pointer 是客户端 CPU 指针（GLES 禁止，绘制时需拷贝到 VBO）；
-// 已绑定（abo!=0）说明 pointer 是 VBO 偏移（可直通）。
-static GLint fp_client_texcoord_abo = 0;
-static GLint fp_client_color_abo = 0;
-
 static GLint fp_current_abo(void) {
     GLint abo = 0;
     es3_functions.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abo);
@@ -1865,23 +1938,25 @@ void fp_vertex_pointer(GLint size, GLenum type, GLsizei stride, const void* poin
     fp_client_vertex_stride = stride; fp_client_vertex_ptr = pointer;
     fp_client_vertex_abo = fp_current_abo();
 }
-// MathCode: 实体常量 lightmap 快照的 VBO 数据源缓存——MC Tessellator 用
-// glBufferSubData 上传交错顶点数据（此刻 data 仍是有效 CPU 指针），记录
-// (abo → data)，unit1 指针设置时（VBO 路径）用指针偏移免费解引用 UV1，
-// 避免每帧 glGetBufferSubData/MapBufferRange 读回 GPU。
-static struct {
-    GLuint abo;
-    GLintptr offset;
-    const void* data;
-    GLsizeiptr size;
-} fp_vbo_upload_cache = {0, 0, NULL, 0};
 
 void fp_note_vbo_upload(GLuint abo, GLintptr offset, GLsizeiptr size, const void* data) {
-    if(abo == 0 || !data) return;
+    if(abo == 0) return;
+    if(!data || size <= 0) {
+        fp_invalidate_vbo_upload(abo);
+        return;
+    }
     fp_vbo_upload_cache.abo = abo;
     fp_vbo_upload_cache.offset = offset;
     fp_vbo_upload_cache.data = data;
     fp_vbo_upload_cache.size = size;
+}
+
+void fp_invalidate_vbo_upload(GLuint abo) {
+    if(abo == 0 || fp_vbo_upload_cache.abo != abo) return;
+    fp_vbo_upload_cache.abo = 0;
+    fp_vbo_upload_cache.offset = 0;
+    fp_vbo_upload_cache.data = NULL;
+    fp_vbo_upload_cache.size = 0;
 }
 
 // MathCode: 生物黑闪根因修复——常量 lightmap 快照只从 VBO 路径（方块段 abo!=0）取值。CPU 拷贝路径的绘制
@@ -1933,9 +2008,10 @@ void fp_texcoord_pointer(GLint size, GLenum type, GLsizei stride, const void* po
         fp_client_texcoord1_size = size; fp_client_texcoord1_type = type;
         fp_client_texcoord1_stride = stride; fp_client_texcoord1_ptr = pointer;
         fp_client_texcoord1_abo = fp_current_abo();
-        fp_client_texcoord1_touched = true;  // MathCode: 本次绘制 lightmap 数据有效标记
+        // CPU 路径 pointer==NULL 表示没有数据；VBO 路径 NULL 是合法偏移 0。
+        fp_client_texcoord1_touched = (pointer != NULL || fp_client_texcoord1_abo != 0);
         // MathCode: VBO 路径快照——从 Tessellator 上传缓存取首顶点亮度
-        fp_snapshot_lightmap_uv_vbo();
+        if(fp_client_texcoord1_touched) fp_snapshot_lightmap_uv_vbo();
         // MathCode: 云黑闪诊断——谁在世界段后设 unit1 指针（量极小，仅 UNIT1 指针设置点）
         if(ltw_lightmap_trace) {
             LTW_ERROR_PRINTF("[LMT] t1ptr size=%d type=0x%x stride=%d ptr=%p abo=%d",
@@ -2005,18 +2081,21 @@ static int fp_texenv_unit_index(GLenum unit) {
 
 // MathCode: 按当前活动纹理单元记录 GL_TEXTURE_2D 启用状态
 // （GL_TEXTURE_2D 是 per-unit 的桌面状态，unit1 的 disable 不能影响 unit0）。
-void fp_set_texture_enabled(bool enabled) {
-    int idx = fp_texenv_unit_index(fp_active_texture);
+void fp_set_texture_enabled_unit(GLenum unit, bool enabled) {
+    int idx = fp_texenv_unit_index(unit);
     if(idx >= 0 && idx < FP_TEXENV_UNITS) {
         if(ltw_tex_trace && fp_texture_enabled[idx] != enabled) {
             LTW_ERROR_PRINTF("[GTR] tee unit=0x%x idx=%d %d->%d en0=%d f%d",
-                             (unsigned)fp_active_texture, idx,
+                             (unsigned)unit, idx,
                              fp_texture_enabled[idx] ? 1 : 0, enabled ? 1 : 0,
                              fp_texture_enabled[0] ? 1 : 0,
                              (int)ltw_tex_trace_frame);
         }
         fp_texture_enabled[idx] = enabled;
     }
+}
+void fp_set_texture_enabled(bool enabled) {
+    fp_set_texture_enabled_unit(fp_active_texture, enabled);
 }
 // MathCode: 实体真实光照窗口锚——lightmap 单元（unit1）的启用状态。
 // MC enableLightmap~disableLightmap 之间设置的 multiTexCoord2f(GL_TEXTURE1)
@@ -2720,9 +2799,13 @@ static void fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
         //    touched 为假时跳过，杜绝残留指针污染。
         {
             const uint8_t* p = (const uint8_t*)fp_client_texcoord1_ptr;
-            if(uv1_touched &&
+            ptrdiff_t uv1snapoff = (p && fp_client_vertex_ptr)
+                                      ? ((const uint8_t*)p - (const uint8_t*)fp_client_vertex_ptr)
+                                      : -1;
+            if(uv1_touched && p && fp_client_vertex_ptr &&
                fp_client_texcoord1_type == GL_SHORT && fp_client_texcoord1_size >= 2 &&
-               fp_client_texcoord1_abo == 0 && fp_client_vertex_abo == 0) {
+               fp_client_texcoord1_abo == 0 && fp_client_vertex_abo == 0 &&
+               uv1snapoff >= 0 && (size_t)uv1snapoff + 4 <= vsize) {
                 int16_t u0 = *(const int16_t*)p;
                 int16_t v0 = *(const int16_t*)(p + 2);
                 if(ltw_lightmap_trace) {
@@ -3051,15 +3134,20 @@ bool fp_prepare_client_arrays(GLsizei count) {
         // 绘制前 MC 设置过 unit1 指针（touched）+ 数据有效性 + 越界防御；
         // 不依赖 enabled（桌面语义 unit1 数组启用状态持久，MC 从不管理）。
         GLintptr v1off = (GLintptr)(intptr_t)fp_client_texcoord1_ptr;
+        bool v1_has_ptr = (fp_client_texcoord1_ptr != NULL) ||
+                          (fp_client_texcoord1_abo != 0);
         size_t v1stride = fp_client_texcoord1_stride
                               ? (size_t)fp_client_texcoord1_stride
                               : (size_t)fp_client_texcoord1_size * fp_type_bytes(fp_client_texcoord1_type);
         if(uv1_touched && fp_client_texcoord1_size > 0 &&
-           fp_client_texcoord1_ptr != NULL &&
+           v1_has_ptr &&
            // MathCode: 同云黑闪修复——unit1 只接受 lightmap 的 short 类型
            (fp_client_texcoord1_type == GL_SHORT ||
             fp_client_texcoord1_type == GL_UNSIGNED_SHORT) &&
-           v1off > 0 && v1stride > 0 &&
+           // VBO 路径 offset 0 是合法偏移（pointer 为 NULL）；CPU 路径无数据时
+           // pointer 为 NULL 且 abo==0，touched 已为 false，不会进入这里。
+           (v1off > 0 || (v1off == 0 && fp_client_texcoord1_abo != 0)) &&
+           v1stride > 0 &&
            (size_t)v1off + v1stride <= (size_t)count * v1stride) {
             es3_functions.glEnableVertexAttribArray(FP_ATTR_UV1);
             es3_functions.glVertexAttribPointer(FP_ATTR_UV1, fp_client_texcoord1_size,
@@ -3438,6 +3526,20 @@ static GLintptr fp_dl_ptr_off(const void* base, const void* p, size_t bytes) {
     return (GLintptr)off;
 }
 
+// 快照里的 unit1（lightmap）顶点坐标布局是否可绑定到 FP_ATTR_UV1。
+// 与 fp_prepare_client_arrays 的 CPU 路径条件保持一致。
+static bool fp_dl_snapshot_uv1_offset(const fp_dl_client_snapshot_t* s,
+                                      size_t vsize, GLintptr* out_off) {
+    if(!s || s->texcoord1_abo != 0 || s->texcoord1_off < 0) return false;
+    if(s->texcoord1_type != GL_SHORT && s->texcoord1_type != GL_UNSIGNED_SHORT) return false;
+    if(s->texcoord1_size < 2) return false;
+    if(s->texcoord1_stride != 0 && s->texcoord1_stride != s->vertex_stride) return false;
+    size_t uv1bytes = (size_t)s->texcoord1_size * sizeof(uint16_t);
+    if((size_t)s->texcoord1_off + uv1bytes > vsize) return false;
+    if(out_off) *out_off = s->texcoord1_off;
+    return true;
+}
+
 // 保存当前客户端数组状态（vertex_off 等字段存原始指针值，供恢复）
 static void fp_dl_save_client_state(fp_dl_client_snapshot_t* out) {
     if(!out) return;
@@ -3510,7 +3612,8 @@ bool fp_dl_capture_client_draw(GLenum mode, GLint first, GLsizei count,
                                bool indexed, GLenum itype, const void* indices) {
     if(!dl_is_compiling()) return false;
     // MathCode: 2026-08-11 GUI 变色修复——绘制被吞入 DL，消费 unit1 touched
-    // 标记（该绘制的 lightmap 数据已进快照，touched 语义由快照替代）。
+    // 标记；快照记录本次绘制是否真实设置过 unit1 指针，避免残留指针误开 UV1。
+    bool uv1_touched = fp_client_texcoord1_touched;
     fp_client_texcoord1_touched = false;
     // 编译期间一律吞掉绘制（不真正画），无论录制是否成功；桌面语义是
     // "编译即收录"，GL_COMPILE_AND_EXECUTE 由 dl_end 在结束时整体执行一次。
@@ -3617,6 +3720,7 @@ bool fp_dl_capture_client_draw(GLenum mode, GLint first, GLsizei count,
     pl->first = first;
     pl->count = count;
     pl->indexed = indexed;
+    pl->texcoord1_touched = uv1_touched ? 1 : 0;
     pl->itype = itype;
     pl->indices_ebo = indices_ebo;
     pl->indices_src_off = indices_off;
@@ -3658,7 +3762,8 @@ static void fp_dl_play_immediate(GLenum mode, const GLfloat* verts, GLsizei coun
 
 // 回放客户端数组绘制：恢复录制时的数组状态，走既有绘制链
 // （QUADS 展开 / 默认 shader / 纹理刷新全部复用，与编译期路径一致）
-static void fp_dl_play_client_draw(const fp_dl_client_snapshot_t* snap, GLenum mode, GLint first,
+static void fp_dl_play_client_draw(const fp_dl_client_snapshot_t* snap, bool uv1_touched,
+                                   GLenum mode, GLint first,
                                    GLsizei count, bool indexed, GLenum itype,
                                    GLuint indices_ebo, GLintptr indices_off,
                                    const void* indices_cpu, uint32_t indices_len,
@@ -3668,10 +3773,12 @@ static void fp_dl_play_client_draw(const fp_dl_client_snapshot_t* snap, GLenum m
     fp_dl_client_snapshot_t save;
     fp_dl_save_client_state(&save);
     bool save_color_active = fp_client_color_active;
+    bool save_uv1_active = fp_client_uv1_active;
     // MathCode: 2026-08-11 GUI 变色修复——回放绘制期间 touched 由快照数据
     // 决定（录制时若设置了 unit1 指针则 lightmap 有效），结束后恢复进入值。
     bool save_touched = fp_client_texcoord1_touched;
-    fp_client_texcoord1_touched = (snap->texcoord1_size > 0 && snap->texcoord1_off >= 0);
+    fp_client_texcoord1_touched = uv1_touched &&
+                                  snap->texcoord1_size > 0 && snap->texcoord1_off >= 0;
     // ITEM/OLDMODEL 格式判别依赖 normal_touched：回放时由快照恢复该标记，
     // 否则 GUI 箱子（无缓存时）永远得不到 uGuiLighting/法线绑定。
     bool save_normal_touched = fp_client_normal_touched;
@@ -3684,6 +3791,9 @@ static void fp_dl_play_client_draw(const fp_dl_client_snapshot_t* snap, GLenum m
         fp_client_texcoord_ptr = (snap->texcoord_enabled && snap->texcoord_off >= 0 && data)
                                      ? (const uint8_t*)data + snap->texcoord_off : NULL;
         fp_client_texcoord_abo = 0;
+        fp_client_texcoord1_ptr = (snap->texcoord1_size > 0 && snap->texcoord1_off >= 0 && data)
+                                      ? (const uint8_t*)data + snap->texcoord1_off : NULL;
+        fp_client_texcoord1_abo = 0;
         fp_client_color_ptr = (snap->color_enabled && snap->color_off >= 0 && data)
                                   ? (const uint8_t*)data + snap->color_off : NULL;
         fp_client_color_abo = 0;
@@ -3695,6 +3805,8 @@ static void fp_dl_play_client_draw(const fp_dl_client_snapshot_t* snap, GLenum m
         fp_client_vertex_abo = snap->vertex_abo;
         fp_client_texcoord_ptr = (const void*)(intptr_t)snap->texcoord_off;
         fp_client_texcoord_abo = snap->texcoord_abo;
+        fp_client_texcoord1_ptr = (const void*)(intptr_t)snap->texcoord1_off;
+        fp_client_texcoord1_abo = snap->texcoord1_abo;
         fp_client_color_ptr = (const void*)(intptr_t)snap->color_off;
         fp_client_color_abo = snap->color_abo;
         fp_client_normal_ptr = (const void*)(intptr_t)snap->normal_off;
@@ -3708,6 +3820,10 @@ static void fp_dl_play_client_draw(const fp_dl_client_snapshot_t* snap, GLenum m
     fp_client_texcoord_size = snap->texcoord_size;
     fp_client_texcoord_type = snap->texcoord_type;
     fp_client_texcoord_stride = snap->texcoord_stride;
+    fp_client_texcoord1_enabled = snap->texcoord1_enabled;
+    fp_client_texcoord1_size = snap->texcoord1_size;
+    fp_client_texcoord1_type = snap->texcoord1_type;
+    fp_client_texcoord1_stride = snap->texcoord1_stride;
     fp_client_color_enabled = snap->color_enabled;
     fp_client_color_size = snap->color_size;
     fp_client_color_type = snap->color_type;
@@ -3756,6 +3872,7 @@ static void fp_dl_play_client_draw(const fp_dl_client_snapshot_t* snap, GLenum m
     // 恢复调用前的客户端数组状态
     fp_dl_restore_client_state(&save);
     fp_client_color_active = save_color_active;
+    fp_client_uv1_active = save_uv1_active;
     fp_client_texcoord1_touched = save_touched;
     fp_client_normal_touched = save_normal_touched;
 }
@@ -3789,6 +3906,8 @@ void fp_frame_reset_lightmap(void) {
                          current_context ? (unsigned)current_context->program : 0u);
     }
     fp_multi_lm_valid = false;
+    fp_cur_lm_valid = false;
+    fp_gui_lm_valid = false;
     fp_last_lightmap_uv_valid = false;
     fp_last_lightmap_uv_snap[0] = 0.0f;
     fp_last_lightmap_uv_snap[1] = 0.0f;
@@ -3820,6 +3939,10 @@ static bool fp_begin_dl_replay(void) {
     dl_saved_texture_valid = (fp_bound_texture != 0);
     dl_saved_texture_enabled = fp_texture_enabled[0];
     dl_saved_single_channel = fp_bound_single_channel;
+    dl_saved_bound_tex1 = (GLint)fp_bound_texture1;
+    dl_saved_texture1_enabled = fp_texture_enabled[1];
+    dl_saved_texture2_enabled = fp_texture_enabled[2];
+    dl_saved_tex1_color = fp_bound_texture1_color_tex;
     // 实体显示列表段无 per-vertex unit1 坐标（桌面固定管线同样如此）：
     // 用最近一次方块渲染的首顶点 lightmap UV 做常量采样，实体整体亮度
     // 随场景昼夜变化（生物/玩家/掉落物模型；受伤红闪走 uLightTint 模拟，
@@ -3872,6 +3995,7 @@ static bool fp_begin_dl_replay(void) {
     dl_current_vao = fp_vao;
     dl_replay_dirty = true;
     dl_last_uuse_color = !fp_client_color_active; // 强制首次缓存绘制重设 uUseColor
+    dl_last_uv1_active = false;
     fp_gui_item_shading_active = false;
     dl_last_gui_shading = false;
     return true;
@@ -3879,6 +4003,14 @@ static bool fp_begin_dl_replay(void) {
 
 // 退出批量回放：一次性恢复应用状态（纹理 / VAO / EAB / ABO / program）。
 static void fp_end_dl_replay(void) {
+    // unit1 绑定/使能也可能被列表内 glBindTexture/glEnable(GL_TEXTURE_2D)
+    // 改写；先还原 unit1 的真实绑定与 CPU 跟踪，再还原 unit0。
+    es3_functions.glActiveTexture(GL_TEXTURE1);
+    es3_functions.glBindTexture(GL_TEXTURE_2D, (GLuint)dl_saved_bound_tex1);
+    fp_bound_texture1 = (GLuint)dl_saved_bound_tex1;
+    fp_bound_texture1_color_tex = dl_saved_tex1_color;
+    fp_texture_enabled[1] = dl_saved_texture1_enabled;
+    fp_texture_enabled[2] = dl_saved_texture2_enabled;
     // 无论录制前是否绑定了纹理都必须还原：录制前为 0 时若跳过恢复，
     // 列表最后一次绑定会留在 unit0，而 fp_bound_texture 仍记 0/旧值，
     // 后续固定管线绘制判定 uUseTex=0 → 水/手整片纯白。
@@ -3927,6 +4059,8 @@ static void fp_end_dl_replay(void) {
     // 防止 GUI 物品光照泄漏到段外的即时模式/普通矩形。
     fp_gui_item_shading_active = false;
     dl_last_gui_shading = false;
+    dl_last_uv1_active = false;
+    fp_client_uv1_active = false;
 }
 
 // 为 CLIENT_DRAW op 建立回放缓存（仅 CPU 快照路径）。录制后的顶点/索引
@@ -3947,6 +4081,9 @@ static bool fp_dl_build_client_cache(dl_op_entry_t* op, const dl_client_draw_pay
     size_t vsize = snap->vertex_stride ? (size_t)snap->vertex_stride
                                        : (size_t)snap->vertex_size * tsize;
     if(vsize == 0) return false;
+    GLintptr uv1_off = -1;
+    bool use_uv1 = p->texcoord1_touched &&
+                   fp_dl_snapshot_uv1_offset(snap, vsize, &uv1_off);
 
     GLuint vao = 0, vbo = 0, ebo = 0;
     es3_functions.glGenVertexArrays(1, &vao);
@@ -3997,6 +4134,17 @@ static bool fp_dl_build_client_cache(dl_op_entry_t* op, const dl_client_draw_pay
                                             (const void*)(intptr_t)snap->normal_off);
     } else {
         es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
+    }
+    // unit1（lightmap）坐标：缓存 VAO 也必须绑定 FP_ATTR_UV1，否则带
+    // 逐顶点光照的显示列表绘制会退回无 lightmap（夜间全亮）。
+    if(use_uv1) {
+        GLsizei uv1stride = snap->vertex_stride ? snap->vertex_stride : (GLsizei)vsize;
+        es3_functions.glEnableVertexAttribArray(FP_ATTR_UV1);
+        es3_functions.glVertexAttribPointer(FP_ATTR_UV1, snap->texcoord1_size,
+                                            snap->texcoord1_type, GL_FALSE, uv1stride,
+                                            (const void*)(intptr_t)uv1_off);
+    } else {
+        es3_functions.glDisableVertexAttribArray(FP_ATTR_UV1);
     }
 
     if(p->indexed) {
@@ -4124,7 +4272,8 @@ static void fp_dl_play_client_cached(dl_op_entry_t* op, const dl_client_draw_pay
             // 挂起批量状态：旧路径自行绑定/绘制/解绑，再重新进入批量
             dl_replay_active = false;
             fp_end_dl_replay();
-            fp_dl_play_client_draw(&p->snap, p->mode, p->first, p->count, p->indexed, p->itype,
+            fp_dl_play_client_draw(&p->snap, p->texcoord1_touched != 0,
+                                   p->mode, p->first, p->count, p->indexed, p->itype,
                                    p->indices_ebo, p->indices_src_off, idx, p->indices_len, data);
             dl_replay_active = fp_begin_dl_replay();
             return;
@@ -4142,6 +4291,8 @@ static void fp_dl_play_client_cached(dl_op_entry_t* op, const dl_client_draw_pay
                                          : (size_t)p->snap.vertex_size * tsize;
     bool use_color = p->snap.color_enabled && p->snap.color_size > 0 && p->snap.color_off >= 0 &&
                      vsize != 0 && (size_t)p->snap.color_off < vsize;
+    bool use_uv1 = p->texcoord1_touched != 0 &&
+                   fp_dl_snapshot_uv1_offset(&p->snap, vsize, NULL);
     // GUI 物品光照：缓存 VAO 已绑定法线，这里按当前投影/光照状态决定
     // uGuiLighting；状态变化必须重设 uniforms（否则沿用上一笔的开关）。
     bool gui_shading = fp_dl_gui_shaded_snapshot(&p->snap) && fp_gui_standard_lighting();
@@ -4152,14 +4303,17 @@ static void fp_dl_play_client_cached(dl_op_entry_t* op, const dl_client_draw_pay
                              p->count, p->snap.vertex_stride,
                              (long)p->snap.normal_off, (long)p->snap.texcoord_off);
     }
+    bool uv1_changed = (use_uv1 != dl_last_uv1_active);
+    fp_client_uv1_active = use_uv1;
     if(dl_replay_dirty || use_color != dl_last_uuse_color ||
-       gui_shading != dl_last_gui_shading) {
+       gui_shading != dl_last_gui_shading || uv1_changed) {
         fp_client_color_active = use_color;
         fp_gui_item_shading_active = gui_shading;
         fp_draw_nofarclip = false;
         fp_set_default_uniforms();
         dl_last_uuse_color = use_color;
         dl_last_gui_shading = gui_shading;
+        dl_last_uv1_active = use_uv1;
         dl_replay_dirty = false;
     }
 
@@ -4188,6 +4342,8 @@ static bool fp_dl_merge_mode_supported(GLenum mode) {
 static bool fp_dl_merge_op_cacheable(const dl_op_entry_t* op, const dl_client_draw_payload_t* p) {
     if(!op || !p || op->type != DL_OP_CLIENT_DRAW || op->size < sizeof(*p)) return false;
     if(p->snap.vertex_abo != 0 || p->snap.texcoord_abo != 0 || p->snap.color_abo != 0) return false;
+    // 整表合并缓存不绑定 FP_ATTR_UV1；带 unit1 光照坐标的 op 必须走逐 op 缓存。
+    if(p->texcoord1_touched) return false;
     if(p->indices_ebo != 0 || p->vertex_len == 0 || p->count <= 0 || p->first != 0) return false;
     if((size_t)p->vertex_off + (size_t)p->vertex_len > (size_t)op->size) return false;
     // 合并 VBO 按 vertex_stride 交错拼接，UV/COLOR 必须与顶点同 stride，
@@ -4387,6 +4543,9 @@ static bool fp_dl_build_merged_cache(fp_dl_list_t* l) {
     } else {
         es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
     }
+    // 合并缓存不接受 UV1 快照（fp_dl_merge_op_cacheable 已拒绝）；
+    // 新 VAO 默认禁用，显式关闭以防属性状态残留。
+    es3_functions.glDisableVertexAttribArray(FP_ATTR_UV1);
 
     es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
     es3_functions.glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(total_indices * sizeof(uint32_t)),
@@ -4429,15 +4588,18 @@ static bool fp_dl_try_play_merged(fp_dl_list_t* l) {
     if(l->merge.draw_count <= 0 || !l->merge.vao || !l->merge.ebo) return false;
 
     fp_client_color_active = l->merge.use_color;
+    fp_client_uv1_active = false;
+    bool uv1_changed = dl_last_uv1_active;
     bool gui_shading = l->merge.gui_shading && fp_gui_standard_lighting();
     if(dl_replay_dirty || l->merge.use_color != dl_last_uuse_color ||
-       gui_shading != dl_last_gui_shading) {
+       gui_shading != dl_last_gui_shading || uv1_changed) {
         fp_gui_item_shading_active = gui_shading;
         fp_draw_nofarclip = false;
         fp_set_default_uniforms();
         dl_replay_dirty = false;
         dl_last_uuse_color = l->merge.use_color;
         dl_last_gui_shading = gui_shading;
+        dl_last_uv1_active = false;
     }
 
     // 每次绘制前强制绑定自己的 VAO + EBO（不信任可能过期的跟踪值），
@@ -4542,7 +4704,8 @@ static void fp_dl_execute_op(dl_op_entry_t* op) {
             if(dl_replay_active) {
                 fp_dl_play_client_cached(op, p, data, idx);
             } else {
-                fp_dl_play_client_draw(&p->snap, p->mode, p->first, p->count, p->indexed, p->itype,
+                fp_dl_play_client_draw(&p->snap, p->texcoord1_touched != 0,
+                                       p->mode, p->first, p->count, p->indexed, p->itype,
                                        p->indices_ebo, p->indices_src_off, idx, p->indices_len, data);
             }
             break;
@@ -4560,7 +4723,8 @@ static void fp_dl_execute_op(dl_op_entry_t* op) {
         case DL_OP_TEXTURE_ENABLE: {
             if(op->size < sizeof(dl_texture_enable_payload_t)) return;
             const dl_texture_enable_payload_t* p = (const dl_texture_enable_payload_t*)payload;
-            fp_set_unit0_texture_enabled(p->enabled != 0);
+            fp_set_texture_enabled_unit(p->unit, p->enabled != 0);
+            dl_replay_dirty = true; // 纹理开关影响 uUseTex/uUseLightMap，绘制前刷新
             break;
         }
         default:
@@ -4698,8 +4862,12 @@ void fp_dl_capture_bind_texture(GLenum target, GLuint texture) {
 
 void fp_dl_capture_texture_enable(bool enabled) {
     if(!dl_is_compiling()) return;
+    GLint unit = GL_TEXTURE0;
+    es3_functions.glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
     dl_texture_enable_payload_t p;
+    memset(&p, 0, sizeof(p));
     p.enabled = enabled ? 1 : 0;
+    p.unit = (GLenum)unit;
     dl_capture_op(DL_OP_TEXTURE_ENABLE, &p, sizeof(p));
 }
 

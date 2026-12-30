@@ -114,6 +114,20 @@ static void free_context(context_t* tw_context) {
     unordered_map_free(tw_context->program_map);
     unordered_map_free(tw_context->framebuffer_map);
     unordered_map_free(tw_context->texture_swztrack_map);
+    for(int i = 0; i < MAX_BOUND_BASEBUFFERS; i++) {
+        unordered_map* map = tw_context->bound_basebuffers[i];
+        if(!map) continue;
+        unordered_map_iterator it;
+        if(unordered_map_iterator_alloc_local(map, &it)) {
+            void* key = NULL;
+            void* value = NULL;
+            while(unordered_map_iterator_next(&it, &key, &value)) {
+                free(value);
+            }
+        }
+        unordered_map_free(map);
+        tw_context->bound_basebuffers[i] = NULL;
+    }
     if(tw_context->extensions_string != NULL) free(tw_context->extensions_string);
     if(tw_context->nextras != 0 && tw_context->extra_extensions_array != NULL) {
         for(int i = 0; i < tw_context->nextras; i++) {
