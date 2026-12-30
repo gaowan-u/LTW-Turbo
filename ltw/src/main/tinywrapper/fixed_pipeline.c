@@ -2765,6 +2765,64 @@ static bool fp_is_end_sky_quad(GLsizei count) {
     return true;
 }
 
+// 识别方块选中框：MC 1.12.2 RenderGlobal.drawBoundingBox 用 18 个顶点的
+// GL_LINE_STRIP（POSITION_COLOR，stride 16，pos@0/color@12）画 12 条边，
+// 靠 alpha=0 顶点"抬笔"。但第 12→13 与 14→15 段（0 基）是连接两条竖边的
+// 斜线，起点 alpha=alpha、终点 alpha=0，混合后仍可见并渐隐（原版一直存在，
+// OptiFine 等用 12 条独立 GL_LINES 规避）。这里识别该 strip 后按 GL_LINES
+// 绘制并跳过这两条对角线段，其余线段与 alpha 渐变保持原样。
+static bool fp_is_selection_box_strip(GLsizei count) {
+    if(count != 18) return false;
+    if(!fp_client_vertex_enabled || fp_client_vertex_size != 3 ||
+       fp_client_vertex_type != GL_FLOAT || fp_client_vertex_stride != 16 ||
+       fp_client_vertex_abo != 0 || !fp_client_vertex_ptr) return false;
+    if(!fp_client_color_enabled || fp_client_color_size != 4 ||
+       fp_client_color_type != GL_UNSIGNED_BYTE || fp_client_color_abo != 0 ||
+       !fp_client_color_ptr) return false;
+    ptrdiff_t coloff = (intptr_t)fp_client_color_ptr - (intptr_t)fp_client_vertex_ptr;
+    if(coloff != 12) return false;
+    const uint8_t* vp = (const uint8_t*)fp_client_vertex_ptr;
+    float p[18][3];
+    uint8_t a[18];
+    for(int i = 0; i < 18; i++) {
+        memcpy(p[i], vp + (size_t)i * 16, sizeof(p[i]));
+        a[i] = vp[(size_t)i * 16 + 12 + 3];
+    }
+    static const uint8_t zero_alpha[18] = {1,0,0,0,0,0,0,0,0,0,0,1,0,1,0,1,0,1};
+    for(int i = 0; i < 18; i++) {
+        if(zero_alpha[i]) {
+            if(a[i] != 0) return false;
+        } else if(a[i] == 0 || a[i] != a[1]) {
+            return false;
+        }
+    }
+    float minx = p[1][0], miny = p[1][1], minz = p[1][2];
+    float maxx = p[8][0], maxy = p[8][1], maxz = p[8][2];
+    if(!(minx < maxx && miny < maxy && minz < maxz)) return false;
+    for(int i = 0; i < 18; i++) {
+        if(!((fabsf(p[i][0] - minx) < 1e-3f || fabsf(p[i][0] - maxx) < 1e-3f) &&
+             (fabsf(p[i][1] - miny) < 1e-3f || fabsf(p[i][1] - maxy) < 1e-3f) &&
+             (fabsf(p[i][2] - minz) < 1e-3f || fabsf(p[i][2] - maxz) < 1e-3f))) return false;
+    }
+    if(memcmp(p[0], p[1], sizeof(p[0])) != 0 ||
+       memcmp(p[16], p[17], sizeof(p[0])) != 0) return false;
+    // 关键顶点顺序：确认 12→13、14→15 确实是跨面对角线
+    if(!(fabsf(p[12][0] - minx) < 1e-3f && fabsf(p[12][1] - miny) < 1e-3f &&
+         fabsf(p[12][2] - maxz) < 1e-3f)) return false;
+    if(!(fabsf(p[13][0] - maxx) < 1e-3f && fabsf(p[13][1] - maxy) < 1e-3f &&
+         fabsf(p[13][2] - maxz) < 1e-3f)) return false;
+    if(!(fabsf(p[14][0] - maxx) < 1e-3f && fabsf(p[14][1] - miny) < 1e-3f &&
+         fabsf(p[14][2] - maxz) < 1e-3f)) return false;
+    if(!(fabsf(p[15][0] - maxx) < 1e-3f && fabsf(p[15][1] - maxy) < 1e-3f &&
+         fabsf(p[15][2] - minz) < 1e-3f)) return false;
+    static bool logged = false;
+    if(!logged) {
+        logged = true;
+        LTW_ERROR_PRINTF("[BOX] selection outline diagonal segments skipped");
+    }
+    return true;
+}
+
 bool fp_prepare_client_arrays(GLsizei count) {
     fp_draw_nofarclip = false;
     if(!fp_program) fp_ensure_program();
@@ -3176,7 +3234,22 @@ bool fp_try_draw_arrays(GLenum mode, GLint first, GLsizei count) {
         return fp_try_compat_program_draw(mode, first, count, false, 0, NULL);
     if(!fp_bind_default_program()) return false;
     fp_prepare_client_arrays(count);
-    es3_functions.glDrawArrays(mode, first, count);
+    if(mode == GL_LINE_STRIP && first == 0 && fp_index_ebo != 0 &&
+       fp_is_selection_box_strip(count)) {
+        static const uint32_t box_seg_indices[30] = {
+            0,1, 1,2, 2,3, 3,4, 4,5, 5,6, 6,7, 7,8, 8,9, 9,10, 10,11, 11,12,
+            /* 跳过 12→13 对角线段 */ 13,14, /* 跳过 14→15 对角线段 */ 15,16, 16,17
+        };
+        es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, fp_index_ebo);
+        es3_functions.glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(box_seg_indices),
+                                   box_seg_indices, GL_STREAM_DRAW);
+        fp_index_ebo_cap = (GLsizeiptr)sizeof(box_seg_indices);
+        es3_functions.glDrawElements(GL_LINES,
+                                     (GLsizei)(sizeof(box_seg_indices) / sizeof(uint32_t)),
+                                     GL_UNSIGNED_INT, NULL);
+    } else {
+        es3_functions.glDrawArrays(mode, first, count);
+    }
     // MathCode: 清除 Tessellator 物品路径的一次性常量 lightmap，防止泄漏
     fp_clear_const_from_draw();
     fp_unbind_default_program();
