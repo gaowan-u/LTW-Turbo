@@ -234,6 +234,7 @@ static const char* fp_vertex_shader_src =
     "layout(location=4) in vec3 aNormal;\n"
     "uniform mat4 uMVP;\n"
     "uniform mat3 uNormalMatrix;\n"
+    "uniform bool uNoFarClip;\n"
     "out vec4 vColor;\n"
     "out vec2 vUV;\n"
     "out vec2 vUV1;\n"
@@ -244,6 +245,9 @@ static const char* fp_vertex_shader_src =
     "    vUV1 = aUV1;\n"
     "    vNormal = uNormalMatrix * aNormal;\n"
     "    gl_Position = uMVP * aPos;\n"
+    // 末地天空盒角点在低渲染距离下会超出天空投影远平面（原版 MC-41822）。
+    // 仅对该笔绘制把 z 夹到远平面内，x/y/w 不变，投影几何与正常距离一致。
+    "    if(uNoFarClip && gl_Position.w > 0.0) gl_Position.z = min(gl_Position.z, gl_Position.w * 0.999);\n"
     "}\n";
 
 // MathCode 2026-10-04 [SHD] shader 可视化调试：config.json "shaderDebug"=1/2/3
@@ -336,6 +340,7 @@ static GLint fp_normalmatrix_loc = -1;
 static GLint fp_guilighting_loc = -1;
 static GLint fp_guilight0_loc = -1;
 static GLint fp_guilight1_loc = -1;
+static GLint fp_nofarclip_loc = -1;
 static GLuint fp_vbo = 0;
 static GLuint fp_vbo_pos = 0;
 static GLuint fp_vbo_color = 0;
@@ -367,6 +372,9 @@ static GLfloat fp_last_alpharef = 0.0f;
 static GLint fp_last_uselightmap = -1;
 static GLint fp_last_lightmapuv_set = -1;
 static GLfloat fp_last_lightmap_uv[2] = {0.5f, 0.5f};
+static GLint fp_last_nofarclip = -1;
+// 本次固定管线绘制是否为末地天空盒（关闭远平面裁剪，见 fp_is_end_sky_quad）
+static bool fp_draw_nofarclip = false;
 
 // alpha test 状态（MC 1.12 文字渲染依赖 GL_ALPHA_TEST）
 static bool fp_alpha_test = false;
@@ -1119,6 +1127,7 @@ static void fp_ensure_program(void) {
     fp_guilighting_loc = es3_functions.glGetUniformLocation(prog, "uGuiLighting");
     fp_guilight0_loc = es3_functions.glGetUniformLocation(prog, "uGuiLight0");
     fp_guilight1_loc = es3_functions.glGetUniformLocation(prog, "uGuiLight1");
+    fp_nofarclip_loc = es3_functions.glGetUniformLocation(prog, "uNoFarClip");
     // [LOC] 一次性打印全部 uniform location——诊断驱动 uniform 布局/重定位
     LTW_ERROR_PRINTF("[LOC] mvp=%d tex=%d usetex=%d usecolor=%d color=%d "
                      "alphafunc=%d alpharef=%d single=%d lighttint=%d lightcolor=%d "
@@ -1223,6 +1232,7 @@ static void fp_flush_immediate(void) {
     fp_client_uv1_active = false;
     fp_lightmap_const_active = false;
     fp_gui_item_shading_active = false;
+    fp_draw_nofarclip = false;
     fp_set_default_uniforms();
     {
         es3_functions.glEnableVertexAttribArray(FP_ATTR_POS);
@@ -2225,6 +2235,12 @@ static void fp_set_default_uniforms(void) {
             es3_functions.glUniform1i(fp_guilighting_loc, gui_lighting);
         fp_last_guilighting = gui_lighting;
     }
+    GLint nofarclip = fp_draw_nofarclip ? 1 : 0;
+    if(!fp_uniforms_initialized || fp_last_nofarclip != nofarclip) {
+        if(fp_nofarclip_loc >= 0)
+            es3_functions.glUniform1i(fp_nofarclip_loc, nofarclip);
+        fp_last_nofarclip = nofarclip;
+    }
     GLint usetex = (fp_bound_texture != 0 && fp_texture_enabled[0]) ? 1 : 0;
     if(!fp_uniforms_initialized || fp_last_tex != 0) {
         if(fp_tex_loc >= 0) es3_functions.glUniform1i(fp_tex_loc, 0);
@@ -2712,7 +2728,45 @@ bool fp_client_arrays_compat_ready(void) {
            fp_client_vertex_ptr && fp_client_vertex_abo == 0;
 }
 
+// 识别末地天空盒面：MC 1.12.2 renderSkyEnd 用 6 个 POSITION_TEX_COLOR quad
+// （4 顶点、顶点 ±100、颜色 40/40/40/255、stride 24）绘制天空盒。低渲染距离
+// 时（4 区块 → 天空投影远平面 = 4*16*2 = 128）立方体角点距离 173 会被远平面
+// 裁掉，露出黑色清屏色，即原版 MC-41822 的"末地天空黑三角"。识别后仅对该笔
+// 绘制关闭远平面裁剪（顶点着色器把 z 夹进远平面，x/y/w 不变），画面几何不变。
+static bool fp_is_end_sky_quad(GLsizei count) {
+    if(count != 4) return false;
+    if(!fp_client_vertex_enabled || fp_client_vertex_size != 3 ||
+       fp_client_vertex_type != GL_FLOAT || fp_client_vertex_stride != 24 ||
+       fp_client_vertex_abo != 0 || !fp_client_vertex_ptr) return false;
+    if(!fp_client_color_enabled || fp_client_color_size != 4 ||
+       fp_client_color_type != GL_UNSIGNED_BYTE || fp_client_color_abo != 0 ||
+       !fp_client_color_ptr) return false;
+    if(!fp_client_texcoord_enabled || fp_client_texcoord_size != 2 ||
+       fp_client_texcoord_type != GL_FLOAT || fp_client_texcoord_abo != 0 ||
+       !fp_client_texcoord_ptr) return false;
+    ptrdiff_t coloff = (intptr_t)fp_client_color_ptr - (intptr_t)fp_client_vertex_ptr;
+    ptrdiff_t uvoff = (intptr_t)fp_client_texcoord_ptr - (intptr_t)fp_client_vertex_ptr;
+    if(coloff != 20 || uvoff != 12) return false;
+    const uint8_t* vp = (const uint8_t*)fp_client_vertex_ptr;
+    for(int i = 0; i < 4; i++) {
+        float p[3];
+        memcpy(p, vp + (size_t)i * 24, sizeof(p));
+        if(fabsf(fabsf(p[0]) - 100.0f) > 0.01f ||
+           fabsf(fabsf(p[1]) - 100.0f) > 0.01f ||
+           fabsf(fabsf(p[2]) - 100.0f) > 0.01f) return false;
+        const uint8_t* c = vp + (size_t)i * 24 + 20;
+        if(c[0] != 40 || c[1] != 40 || c[2] != 40 || c[3] != 255) return false;
+    }
+    static bool logged = false;
+    if(!logged) {
+        logged = true;
+        LTW_ERROR_PRINTF("[SKY] end skybox far-plane clipping disabled");
+    }
+    return true;
+}
+
 bool fp_prepare_client_arrays(GLsizei count) {
+    fp_draw_nofarclip = false;
     if(!fp_program) fp_ensure_program();
     if(!fp_program) return false;
 
@@ -2830,6 +2884,7 @@ bool fp_prepare_client_arrays(GLsizei count) {
     // （pointer 是 VBO 偏移）→ 直通。不能用绘制时的当前绑定判断（应用
     // 可能在 glVertexPointer 之后绑定/解绑了 ARRAY_BUFFER 做别的事）。
     if(fp_client_vertex_abo == 0) {
+        fp_draw_nofarclip = fp_is_end_sky_quad(count);
         fp_upload_client_arrays(count, uv1_touched);
     } else {
         // VBO 路径：pointer 是偏移，直通（必须先绑定对应的 VBO，偏移才有效）。
@@ -3017,6 +3072,8 @@ bool fp_prepare_client_arrays(GLsizei count) {
     }
     // attribute 启用情况影响 uUseColor，这里重设 uniforms（bind 先于 prepare）
     fp_set_default_uniforms();
+    // 只在本次绘制生效：后续绘制重新判定，避免 uNoFarClip 泄漏
+    fp_draw_nofarclip = false;
     // MathCode 2026-12-18 [LMT] 纹理绑定真值探针：大绘制（区块/水/实体段）
     // 记录 CPU 跟踪 vs 驱动真值，定位 uUseTex 被误判为 0 的白水问题。
     if(ltw_lightmap_trace && count >= 512) {
@@ -3980,6 +4037,7 @@ static void fp_dl_play_client_cached(dl_op_entry_t* op, const dl_client_draw_pay
        gui_shading != dl_last_gui_shading) {
         fp_client_color_active = use_color;
         fp_gui_item_shading_active = gui_shading;
+        fp_draw_nofarclip = false;
         fp_set_default_uniforms();
         dl_last_uuse_color = use_color;
         dl_last_gui_shading = gui_shading;
@@ -4256,6 +4314,7 @@ static bool fp_dl_try_play_merged(fp_dl_list_t* l) {
     if(dl_replay_dirty || l->merge.use_color != dl_last_uuse_color ||
        gui_shading != dl_last_gui_shading) {
         fp_gui_item_shading_active = gui_shading;
+        fp_draw_nofarclip = false;
         fp_set_default_uniforms();
         dl_replay_dirty = false;
         dl_last_uuse_color = l->merge.use_color;
