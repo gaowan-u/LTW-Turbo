@@ -24,7 +24,13 @@ char* gl4es_inplace_replace(char* pBuffer, int* size, const char* S, const char*
         return pBuffer;
     }
     int lS = strlen(S), lD = strlen(D);
-    pBuffer = gl4es_resize_if_needed(pBuffer, size, (lD-lS)*gl4es_count_string(pBuffer, S));
+    if (lS == 0) return pBuffer;
+    long long delta = (long long)(lD - lS) * gl4es_count_string(pBuffer, S);
+    if (delta > INT_MAX || delta < INT_MIN) {
+        fprintf(stderr, "LTW: size overflow in gl4es_inplace_replace\n");
+        return NULL;
+    }
+    pBuffer = gl4es_resize_if_needed(pBuffer, size, (int)delta);
     if (!pBuffer) {
         fprintf(stderr, "LTW: gl4es_resize_if_needed failed in gl4es_inplace_replace\n");
         return NULL;
@@ -169,6 +175,7 @@ int gl4es_count_string(const char* pBuffer, const char* S)
 {
     const char* p = pBuffer;
     int lS = strlen(S);
+    if (lS == 0) return 0;
     int n = 0;
     while((p = strstr(p, S)))
     {
@@ -185,6 +192,7 @@ const char* gl4es_find_string(const char* pBuffer, const char* S)
 {
     const char* p = pBuffer;
     int lS = strlen(S);
+    if (lS == 0) return NULL;
     while((p = strstr(p, S)))
     {
         // found an occurrence of S
@@ -200,6 +208,7 @@ char* gl4es_find_string_nc(char* pBuffer, const char* S)
 {
     char* p = pBuffer;
     int lS = strlen(S);
+    if (lS == 0) return NULL;
     while((p = strstr(p, S)))
     {
         // found an occurrence of S
@@ -212,57 +221,59 @@ char* gl4es_find_string_nc(char* pBuffer, const char* S)
 }
 
 char* gl4es_resize_if_needed(char* pBuffer, int *size, int addsize) {
-    char* p = pBuffer;
-    int current_size = *size;
-    int str_len = (int)strlen(pBuffer);
-    
-    // 检查 addsize 是否会导致溢出
-    if (addsize < 0 || str_len < 0) {
+    if (!pBuffer || !size) {
+        fprintf(stderr, "LTW: Invalid parameters in gl4es_resize_if_needed (NULL pointer)\n");
+        return NULL;
+    }
+    if (*size < 0) {
         fprintf(stderr, "LTW: Invalid size parameters in gl4es_resize_if_needed\n");
         return NULL;
     }
-    
-    // 检查 newsize 是否溢出
-    if (str_len > INT_MAX - addsize - 1) {
-        fprintf(stderr, "LTW: Integer overflow in gl4es_resize_if_needed (newsize calculation)\n");
+    int current_size = *size;
+    size_t str_len = strlen(pBuffer);
+
+    // 支持负 addsize（缩短替换）：计算新的字符串长度（含结尾 NUL），
+    // 只要求结果长度合法；缩短时无需 realloc，缓冲容量保持原值。
+    if (str_len > (size_t)INT_MAX - 1) {
+        fprintf(stderr, "LTW: Shader string too large in gl4es_resize_if_needed\n");
         return NULL;
     }
-    int newsize = str_len + addsize + 1;
-    
+    long long newsize_ll = (long long)str_len + (long long)addsize + 1;
+    if (newsize_ll <= 0 || newsize_ll > INT_MAX) {
+        fprintf(stderr, "LTW: Invalid size parameters in gl4es_resize_if_needed\n");
+        return NULL;
+    }
+    int newsize = (int)newsize_ll;
+
     if (newsize > current_size) {
         // Optimize: Pre-allocate extra space to reduce frequent realloc calls
         // Use exponential growth strategy (1.5x or 2x) for better amortized performance
-        int growth_size = current_size + (current_size >> 1); // 1.5x growth
-        if (growth_size < current_size) {
-            // 溢出检查失败，使用更保守的增长策略
-            growth_size = current_size + 256;
-        }
+        long long growth_size = (long long)current_size + (current_size >> 1); // 1.5x growth
         if (growth_size < newsize) {
             growth_size = newsize;
         }
         // Ensure minimum growth of 256 bytes to avoid tiny allocations
         if (growth_size - current_size < 256) {
-            if (current_size > INT_MAX - 256) {
-                fprintf(stderr, "LTW: Integer overflow in gl4es_resize_if_needed (minimum growth)\n");
-                return NULL;
-            }
-            growth_size = current_size + 256;
+            growth_size = (long long)current_size + 256;
         }
-        // 最终溢出检查
-        if (growth_size < current_size || growth_size < newsize) {
+        // 最终溢出/上限检查
+        if (growth_size < newsize) {
+            growth_size = newsize;
+        }
+        if (growth_size < current_size || growth_size > INT_MAX) {
             fprintf(stderr, "LTW: Integer overflow in gl4es_resize_if_needed (final check)\n");
             return NULL;
         }
-        char* new_ptr = (char*)realloc(pBuffer, growth_size);
+        char* new_ptr = (char*)realloc(pBuffer, (size_t)growth_size);
         if (!new_ptr) {
             // realloc failed, log error and return NULL to indicate failure
-            fprintf(stderr, "LTW: Failed to reallocate buffer in gl4es_resize_if_needed (requested %d bytes)\n", growth_size);
+            fprintf(stderr, "LTW: Failed to reallocate buffer in gl4es_resize_if_needed (requested %d bytes)\n", (int)growth_size);
             return NULL;
         }
-        p = new_ptr;
-        *size = growth_size;
+        pBuffer = new_ptr;
+        *size = (int)growth_size;
     }
-    return p;
+    return pBuffer;
 }
 
 char* gl4es_append(char* pBuffer, int* size, const char* S) {
@@ -364,6 +375,7 @@ int gl4es_countstring_simple(char* pBuffer, const char* S)
 {
     char* p = pBuffer;
     int lS = strlen(S);
+    if (lS == 0) return 0;
     int n = 0;
     while((p = strstr(p, S)))
     {
@@ -381,7 +393,13 @@ char* gl4es_inplace_replace_simple(char* pBuffer, int* size, const char* S, cons
         return pBuffer;
     }
     int lS = strlen(S), lD = strlen(D);
-    pBuffer = gl4es_resize_if_needed(pBuffer, size, (lD-lS)*gl4es_countstring_simple(pBuffer, S));
+    if (lS == 0) return pBuffer;
+    long long delta = (long long)(lD - lS) * gl4es_countstring_simple(pBuffer, S);
+    if (delta > INT_MAX || delta < INT_MIN) {
+        fprintf(stderr, "LTW: size overflow in gl4es_inplace_replace_simple\n");
+        return NULL;
+    }
+    pBuffer = gl4es_resize_if_needed(pBuffer, size, (int)delta);
     if (!pBuffer) {
         fprintf(stderr, "LTW: gl4es_resize_if_needed failed in gl4es_inplace_replace_simple\n");
         return NULL;
@@ -400,4 +418,4 @@ char* gl4es_inplace_replace_simple(char* pBuffer, int* size, const char* S, cons
 
     return pBuffer;
 }
-#pragma GCC visibility pop(hidden)
+#pragma GCC visibility pop

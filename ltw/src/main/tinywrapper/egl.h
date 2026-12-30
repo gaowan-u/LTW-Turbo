@@ -69,6 +69,9 @@ typedef struct {
 } texture_swizzle_track_t;
 
 typedef struct {
+    GLint in_internalformat;
+    GLenum in_type;
+    GLenum in_format;
     GLint internalformat;
     GLenum type;
     GLenum format;
@@ -85,6 +88,7 @@ typedef struct {
     GLenum shader_type;
     GLchar* source;
     bool compat;   // 源码使用 GLSL 1.20 固定管线内建（gl_Vertex 等），已重写
+    bool delete_pending; // glDeleteShader 时仍被 program 引用，延迟到 detach 后真正删除
 } shader_info_t;
 
 typedef struct {
@@ -92,6 +96,9 @@ typedef struct {
     GLuint vert_shader;
     bool compat;   // 程序由兼容着色器链接，绘制前需喂固定管线 attribute/uniform
     GLchar* colorbindings[MAX_DRAWBUFFERS];
+    GLuint* attached_shaders;
+    size_t attached_count;
+    size_t attached_capacity;
 } program_info_t;
 
 typedef struct {

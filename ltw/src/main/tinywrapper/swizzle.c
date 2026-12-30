@@ -19,6 +19,9 @@
 //#include <GL/glext.h>
 
 #define GL_TEXTURE_SWIZZLE_RGBA 0x8E46
+#ifndef GL_INTENSITY
+#define GL_INTENSITY 0x8049
+#endif
 
 static void swizzle_process_bgra(GLenum* swizzle) {
     GLenum red_src = swizzle[0];
@@ -157,7 +160,7 @@ INTERNAL void swizzle_process_upload(GLenum target, GLenum* format, GLenum* type
     // 已把 internalformat 映射为 GL_R8），这里必须同步转换 SubImage。
     if((*format) == GL_ALPHA) {
         *format = GL_RED;
-    } else if((*format) == GL_LUMINANCE) {
+    } else if((*format) == GL_LUMINANCE || (*format) == GL_INTENSITY) {
         *format = GL_RED;
     } else if((*format) == GL_LUMINANCE_ALPHA) {
         *format = GL_RG;

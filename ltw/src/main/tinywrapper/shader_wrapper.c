@@ -171,9 +171,6 @@ static void print_cache_stats(void) {
  * Rewrite them into explicit output variables with a single-pass scan.
  * Returns a newly allocated string, or NULL if no rewrite was needed.
  */
-#define MAX_FRAGDATA_SLOTS 16
-#define MAX_FRAG_REPLACES 64
-
 typedef struct {
     size_t off;      // offset of the match in the source
     uint8_t kind;    // 0: gl_FragColor, 1: gl_FragData[N]
@@ -186,106 +183,222 @@ static inline bool is_ident_char(char c) {
            (c >= '0' && c <= '9') || c == '_';
 }
 
-static int slot_in_list(const int* slots, int n, int slot) {
-    for (int i = 0; i < n; i++) if (slots[i] == slot) return 1;
-    return 0;
+// 跳过空白与注释（// 和 /* */），返回下一个 token 起点。
+static const GLchar* ltws_skip_ws_comments(const GLchar* p) {
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (p[0] == '/' && p[1] == '/') {
+            p += 2;
+            while (*p && *p != '\n') p++;
+            continue;
+        }
+        if (p[0] == '/' && p[1] == '*') {
+            const GLchar* end = strstr(p + 2, "*/");
+            if (!end) return p + strlen(p);
+            p = end + 2;
+            continue;
+        }
+        return p;
+    }
 }
 
-// Collect every gl_FragColor / gl_FragData[N] occurrence with proper
-// identifier boundaries. Returns the number of matches.
-static int collect_frag_matches(const GLchar* src, frag_match_t* m, int max_m,
-                                int* slots, int* nslots) {
-    const GLchar* p = src;
-    int n = 0;
-    while (n < max_m && (p = strstr(p, "gl_Frag")) != NULL) {
-        bool valid = (p == src || !is_ident_char(p[-1]));
-        if (p[7] == 'C' && strncmp(p, "gl_FragColor", 12) == 0 &&
-            valid && !is_ident_char(p[12])) {
-            m[n++] = (frag_match_t){ (size_t)(p - src), 0, 0, 12 };
-            p += 12;
-        } else if (p[7] == 'D' && strncmp(p, "gl_FragData", 11) == 0 &&
-                   valid && p[11] == '[') {
-            const GLchar* q = p + 12;
-            int slot = 0;
-            while (q[0] >= '0' && q[0] <= '9') { slot = slot * 10 + (q[0] - '0'); q++; }
-            if (q > p + 12 && q[0] == ']' && slot <= 255) {
-                if (*nslots < MAX_FRAGDATA_SLOTS && !slot_in_list(slots, *nslots, slot))
-                    slots[(*nslots)++] = slot;
-                m[n++] = (frag_match_t){ (size_t)(p - src), 1, (uint8_t)slot, (size_t)(q + 1 - p) };
-                p = q + 1;
-                continue;
-            }
-            p += 11;
-        } else {
-            p += 8;
+static bool frag_match_at(const GLchar* src, const GLchar* p, frag_match_t* out) {
+    if (strncmp(p, "gl_FragColor", 12) == 0 && !is_ident_char(p[12])) {
+        out->off = (size_t)(p - src);
+        out->kind = 0;
+        out->slot = 0;
+        out->old_len = 12;
+        return true;
+    }
+    if (strncmp(p, "gl_FragData", 11) == 0 && p[11] == '[') {
+        const GLchar* q = p + 12;
+        int slot = 0;
+        int digits = 0;
+        while (q[0] >= '0' && q[0] <= '9' && digits < 3) {
+            slot = slot * 10 + (q[0] - '0');
+            digits++;
+            q++;
+        }
+        if (digits > 0 && q[0] == ']' && slot <= 255) {
+            out->off = (size_t)(p - src);
+            out->kind = 1;
+            out->slot = (uint8_t)slot;
+            out->old_len = (size_t)(q + 1 - p);
+            return true;
         }
     }
-    return n;
+    return false;
 }
 
-// Byte offset right after the #version/#extension directive lines.
+// Byte offset right after the leading #version/#extension/#... directive lines,
+// skipping leading whitespace/comments before directives.
 static int find_insert_point(const GLchar* src) {
-    const GLchar* line = src;
-    while (*line == '#') {
-        line = strchr(line, '\n');
-        if (line == NULL) return -1;
-        line++;
+    const GLchar* p = src;
+    const GLchar* insert = NULL;
+    for (;;) {
+        const GLchar* q = ltws_skip_ws_comments(p);
+        if (*q == '#') {
+            const GLchar* eol = strchr(q, '\n');
+            if (eol == NULL) {
+                insert = q + strlen(q);
+                break;
+            }
+            p = eol + 1;
+            insert = p;
+            continue;
+        }
+        break;
     }
-    return (int)(line - src);
+    return insert ? (int)(insert - src) : 0;
 }
 
 static GLchar* rewrite_frag_outputs(const GLchar* src) {
-    frag_match_t m[MAX_FRAG_REPLACES];
-    int slots[MAX_FRAGDATA_SLOTS];
-    int nslots = 0;
-    int n = collect_frag_matches(src, m, MAX_FRAG_REPLACES, slots, &nslots);
-    if (n == 0) return NULL;
+    frag_match_t* matches = NULL;
+    size_t n_matches = 0, match_cap = 0, n_color = 0;
+    bool slot_used[256] = {0};
 
-    int insert = find_insert_point(src);
-    if (insert < 0) insert = (int)strlen(src);
-
-    // Build the output variable declarations.
-    char decl[1024];
-    char* d = decl;
-    int n_color = 0;
-    for (int i = 0; i < n; i++) if (m[i].kind == 0) n_color++;
-    if (n_color > 0) {
-        memcpy(d, "out highp vec4 ltw_FragColor;\n", 30);
-        d += 30;
+    const GLchar* p = src;
+    while (*p) {
+        if (p[0] == '/' && p[1] == '/') {
+            const GLchar* eol = strchr(p, '\n');
+            p = eol ? eol + 1 : p + strlen(p);
+            continue;
+        }
+        if (p[0] == '/' && p[1] == '*') {
+            const GLchar* end = strstr(p + 2, "*/");
+            p = end ? end + 2 : p + strlen(p);
+            continue;
+        }
+        if (p[0] == 'g' && strncmp(p, "gl_Frag", 7) == 0 &&
+            (p == src || !is_ident_char(p[-1]))) {
+            frag_match_t mm;
+            if (frag_match_at(src, p, &mm)) {
+                if (n_matches == match_cap) {
+                    size_t ncap = match_cap ? match_cap * 2 : 64;
+                    frag_match_t* nm = (frag_match_t*)realloc(matches, ncap * sizeof(*nm));
+                    if (!nm) {
+                        free(matches);
+                        return NULL;
+                    }
+                    matches = nm;
+                    match_cap = ncap;
+                }
+                matches[n_matches++] = mm;
+                if (mm.kind == 0) n_color++;
+                else slot_used[mm.slot] = true;
+                p += mm.old_len;
+                continue;
+            }
+        }
+        p++;
     }
-    for (int i = 0; i < nslots; i++) {
-        int l = snprintf(d, sizeof(decl) - (size_t)(d - decl),
-                         "layout(location = %d) out highp vec4 ltw_FragData%d;\n", slots[i], slots[i]);
-        d += l;
+    if (n_matches == 0) {
+        free(matches);
+        return NULL;
     }
-    size_t decl_len = (size_t)(d - decl);
 
-    // gl_FragColor grows by 1 byte; gl_FragData[N] keeps the same length.
-    size_t new_len = strlen(src) + (size_t)n_color + decl_len;
-    GLchar* out = malloc(new_len + 1);
-    if (out == NULL) return NULL;
+    int insert_i = find_insert_point(src);
+    size_t insert = (insert_i < 0) ? strlen(src) : (size_t)insert_i;
 
-    // src[0..insert) | declarations | src[insert..] with replacements.
-    size_t o = 0, s = (size_t)insert;
-    memcpy(out + o, src, (size_t)insert);
-    o += (size_t)insert;
-    memcpy(out + o, decl, decl_len);
-    o += decl_len;
-    for (int i = 0; i < n; i++) {
-        memcpy(out + o, src + s, m[i].off - s);
-        o += m[i].off - s;
-        if (m[i].kind == 0) {
+    static const char frag_color_decl[] = "out highp vec4 ltw_FragColor;\n";
+    size_t decl_len = n_color ? (sizeof(frag_color_decl) - 1) : 0;
+    for (int s = 0; s < 256; s++) {
+        if (!slot_used[s]) continue;
+        char tmp[80];
+        int l = snprintf(tmp, sizeof(tmp),
+                         "layout(location = %d) out highp vec4 ltw_FragData%d;\n", s, s);
+        if (l <= 0 || (size_t)l >= sizeof(tmp)) {
+            free(matches);
+            return NULL;
+        }
+        decl_len += (size_t)l;
+    }
+
+    size_t src_len = strlen(src);
+    if (src_len > SIZE_MAX - decl_len - n_color - 1) {
+        free(matches);
+        return NULL;
+    }
+    size_t cap = src_len + decl_len + n_color + 1;
+    GLchar* out = (GLchar*)malloc(cap);
+    if (!out) {
+        free(matches);
+        return NULL;
+    }
+
+    size_t o = 0, cursor = 0;
+    bool decl_done = false;
+    for (size_t i = 0; i < n_matches; i++) {
+        size_t off = matches[i].off;
+        if (!decl_done && insert <= off) {
+            if (insert > cursor) {
+                memcpy(out + o, src + cursor, insert - cursor);
+                o += insert - cursor;
+            }
+            if (n_color) {
+                memcpy(out + o, frag_color_decl, sizeof(frag_color_decl) - 1);
+                o += sizeof(frag_color_decl) - 1;
+            }
+            for (int s = 0; s < 256; s++) {
+                if (!slot_used[s]) continue;
+                int l = snprintf((char*)out + o, cap - o,
+                                 "layout(location = %d) out highp vec4 ltw_FragData%d;\n", s, s);
+                if (l <= 0) {
+                    free(out);
+                    free(matches);
+                    return NULL;
+                }
+                o += (size_t)l;
+            }
+            cursor = insert;
+            decl_done = true;
+        }
+        if (off > cursor) {
+            memcpy(out + o, src + cursor, off - cursor);
+            o += off - cursor;
+        }
+        if (matches[i].kind == 0) {
             memcpy(out + o, "ltw_FragColor", 13);
             o += 13;
         } else {
-            int l = snprintf((char*)out + o, 32, "ltw_FragData%d", m[i].slot);
+            int l = snprintf((char*)out + o, cap - o, "ltw_FragData%d", matches[i].slot);
+            if (l <= 0) {
+                free(out);
+                free(matches);
+                return NULL;
+            }
             o += (size_t)l;
         }
-        s = m[i].off + m[i].old_len;
+        cursor = off + matches[i].old_len;
     }
-    memcpy(out + o, src + s, strlen(src) - s);
-    o += strlen(src) - s;
+    if (!decl_done) {
+        if (insert > cursor) {
+            memcpy(out + o, src + cursor, insert - cursor);
+            o += insert - cursor;
+            cursor = insert;
+        }
+        if (n_color) {
+            memcpy(out + o, frag_color_decl, sizeof(frag_color_decl) - 1);
+            o += sizeof(frag_color_decl) - 1;
+        }
+        for (int s = 0; s < 256; s++) {
+            if (!slot_used[s]) continue;
+            int l = snprintf((char*)out + o, cap - o,
+                             "layout(location = %d) out highp vec4 ltw_FragData%d;\n", s, s);
+            if (l <= 0) {
+                free(out);
+                free(matches);
+                return NULL;
+            }
+            o += (size_t)l;
+        }
+    }
+    if (cursor < src_len) {
+        memcpy(out + o, src + cursor, src_len - cursor);
+        o += src_len - cursor;
+    }
     out[o] = 0;
+    free(matches);
     return out;
 }
 
@@ -303,31 +416,57 @@ static GLchar* rewrite_frag_outputs(const GLchar* src) {
 static bool src_has_ident(const char* src, const char* name) {
     size_t n = strlen(name);
     const char* p = src;
-    while ((p = strstr(p, name)) != NULL) {
-        bool left_ok = (p == src) || !is_ident_char(p[-1]);
-        bool right_ok = !is_ident_char(p[n]);
-        if (left_ok && right_ok) return true;
-        p += n;
+    while (*p) {
+        if (p[0] == '/' && p[1] == '/') {
+            const char* eol = strchr(p, '\n');
+            p = eol ? eol + 1 : p + strlen(p);
+            continue;
+        }
+        if (p[0] == '/' && p[1] == '*') {
+            const char* end = strstr(p + 2, "*/");
+            p = end ? end + 2 : p + strlen(p);
+            continue;
+        }
+        if (is_ident_char(*p)) {
+            const char* start = p;
+            while (is_ident_char(*p)) p++;
+            if ((size_t)(p - start) == n && memcmp(start, name, n) == 0) return true;
+            continue;
+        }
+        p++;
     }
     return false;
 }
 
 static bool src_is_legacy_120(const char* src) {
-    const char* p = src;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    const char* p = ltws_skip_ws_comments(src);
     if (strncmp(p, "#version", 8) != 0) return false;
     p += 8;
+    if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') return false;
     while (*p == ' ' || *p == '\t') p++;
     int v = 0;
     while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
     return v > 0 && v <= 120;
 }
 
-static const char* COMPAT_DEFINES =
+static const char* COMPAT_DEFINES_VERTEX =
     "#define gl_Vertex ltw_Vertex\n"
     "#define gl_Color ltw_Color\n"
+    "#define gl_FrontColor ltw_vColor\n"
+    "#define gl_BackColor ltw_vColor\n"
     "#define gl_MultiTexCoord0 ltw_MultiTexCoord0\n"
     "#define gl_MultiTexCoord1 ltw_MultiTexCoord1\n"
+    "#define gl_ModelViewMatrix ltw_ModelViewMatrix\n"
+    "#define gl_ProjectionMatrix ltw_ProjectionMatrix\n"
+    "#define gl_ModelViewProjectionMatrix ltw_ModelViewProjectionMatrix\n"
+    "#define gl_ProjectionMatrixInverse ltw_ProjectionMatrixInverse\n"
+    "#define gl_FogFragCoord ltw_FogFragCoord\n"
+    "#define gl_Fog ltw_Fog\n";
+
+static const char* COMPAT_DEFINES_FRAGMENT =
+    "#define gl_Color ltw_vColor\n"
+    "#define gl_MultiTexCoord0 ltw_vTexCoord0\n"
+    "#define gl_MultiTexCoord1 ltw_vTexCoord1\n"
     "#define gl_ModelViewMatrix ltw_ModelViewMatrix\n"
     "#define gl_ProjectionMatrix ltw_ProjectionMatrix\n"
     "#define gl_ModelViewProjectionMatrix ltw_ModelViewProjectionMatrix\n"
@@ -348,20 +487,80 @@ static const char* COMPAT_DECL_VERTEX =
     "uniform mat4 ltw_ProjectionMatrix;\n"
     "uniform mat4 ltw_ModelViewProjectionMatrix;\n"
     "uniform mat4 ltw_ProjectionMatrixInverse;\n"
+    "varying vec4 ltw_vColor;\n"
+    "varying vec4 ltw_vTexCoord0;\n"
+    "varying vec4 ltw_vTexCoord1;\n"
     "varying float ltw_FogFragCoord;\n";
 
-static const char* COMPAT_DECL_FRAGMENT =
+static const char* COMPAT_DECL_FRAGMENT_COMMON =
     "uniform mat4 ltw_ModelViewMatrix;\n"
     "uniform mat4 ltw_ProjectionMatrix;\n"
     "uniform mat4 ltw_ModelViewProjectionMatrix;\n"
-    "uniform mat4 ltw_ProjectionMatrixInverse;\n"
-    "varying float ltw_FogFragCoord;\n";
+    "uniform mat4 ltw_ProjectionMatrixInverse;\n";
+
+static void ltws_append_str(char* dst, size_t cap, const char* src) {
+    size_t used = strlen(dst);
+    if (used >= cap - 1) return;
+    size_t avail = cap - 1 - used;
+    size_t n = strlen(src);
+    if (n > avail) n = avail;
+    memcpy(dst + used, src, n);
+    dst[used + n] = 0;
+}
+
+// 找到 vertex main() 函数体起始 '{' 之后的位置；失败返回 -1。
+static int find_main_body_pos(const GLchar* src) {
+    const GLchar* p = src;
+    while (*p) {
+        if (p[0] == '/' && p[1] == '/') {
+            const GLchar* eol = strchr(p, '\n');
+            p = eol ? eol + 1 : p + strlen(p);
+            continue;
+        }
+        if (p[0] == '/' && p[1] == '*') {
+            const GLchar* end = strstr(p + 2, "*/");
+            p = end ? end + 2 : p + strlen(p);
+            continue;
+        }
+        if (is_ident_char(*p)) {
+            const GLchar* start = p;
+            while (is_ident_char(*p)) p++;
+            if ((size_t)(p - start) == 4 && strncmp(start, "main", 4) == 0) {
+                const GLchar* q = ltws_skip_ws_comments(p);
+                if (*q == '(') {
+                    int depth = 0;
+                    while (*q) {
+                        if (q[0] == '/' && (q[1] == '/' || q[1] == '*')) {
+                            q = ltws_skip_ws_comments(q);
+                            continue;
+                        }
+                        if (*q == '(') depth++;
+                        else if (*q == ')') {
+                            depth--;
+                            if (depth == 0) { q++; break; }
+                        }
+                        q++;
+                    }
+                    if (depth == 0) {
+                        q = ltws_skip_ws_comments(q);
+                        if (*q == '{') return (int)(q + 1 - src);
+                    }
+                }
+            }
+            continue;
+        }
+        p++;
+    }
+    return -1;
+}
 
 // 返回重写后的新源码（调用方接管释放）；不需要重写时返回 NULL。
 static GLchar* rewrite_compat_builtins(const GLchar* src, GLenum shader_type) {
     if (!src || !src_is_legacy_120(src)) return NULL;
     bool used = src_has_ident(src, "gl_Vertex") ||
                 src_has_ident(src, "gl_Color") ||
+                src_has_ident(src, "gl_FrontColor") ||
+                src_has_ident(src, "gl_BackColor") ||
                 src_has_ident(src, "gl_MultiTexCoord0") ||
                 src_has_ident(src, "gl_MultiTexCoord1") ||
                 src_has_ident(src, "gl_ModelViewMatrix") ||
@@ -372,29 +571,72 @@ static GLchar* rewrite_compat_builtins(const GLchar* src, GLenum shader_type) {
                 src_has_ident(src, "gl_Fog");
     if (!used) return NULL;
 
+    const char* defines = NULL;
+    char stage_decl_buf[1024];
+    stage_decl_buf[0] = 0;
+    char prologue_buf[512];
+    prologue_buf[0] = 0;
+
+    if (shader_type == GL_VERTEX_SHADER) {
+        defines = COMPAT_DEFINES_VERTEX;
+        ltws_append_str(stage_decl_buf, sizeof(stage_decl_buf), COMPAT_DECL_VERTEX);
+        // 统一在 main() 开头写入所有固定管线 varying，保证 fragment 只引用
+        // gl_Color / gl_MultiTexCoord* 而 vertex 没显式用到时仍有对应输出。
+        ltws_append_str(prologue_buf, sizeof(prologue_buf),
+                        "ltw_vColor = ltw_Color;\n"
+                        "ltw_vTexCoord0 = ltw_MultiTexCoord0;\n"
+                        "ltw_vTexCoord1 = ltw_MultiTexCoord1;\n");
+        if (!src_has_ident(src, "gl_FogFragCoord"))
+            ltws_append_str(prologue_buf, sizeof(prologue_buf),
+                            "ltw_FogFragCoord = length((ltw_ModelViewMatrix * ltw_Vertex).xyz);\n");
+    } else if (shader_type == GL_FRAGMENT_SHADER) {
+        defines = COMPAT_DEFINES_FRAGMENT;
+        ltws_append_str(stage_decl_buf, sizeof(stage_decl_buf), COMPAT_DECL_FRAGMENT_COMMON);
+        if (src_has_ident(src, "gl_Color"))
+            ltws_append_str(stage_decl_buf, sizeof(stage_decl_buf), "varying vec4 ltw_vColor;\n");
+        if (src_has_ident(src, "gl_MultiTexCoord0"))
+            ltws_append_str(stage_decl_buf, sizeof(stage_decl_buf), "varying vec4 ltw_vTexCoord0;\n");
+        if (src_has_ident(src, "gl_MultiTexCoord1"))
+            ltws_append_str(stage_decl_buf, sizeof(stage_decl_buf), "varying vec4 ltw_vTexCoord1;\n");
+        if (src_has_ident(src, "gl_FogFragCoord"))
+            ltws_append_str(stage_decl_buf, sizeof(stage_decl_buf), "varying float ltw_FogFragCoord;\n");
+    } else {
+        return NULL;
+    }
+
     int insert = find_insert_point(src);
     if (insert < 0) insert = 0;
 
-    const char* stage_decl = (shader_type == GL_VERTEX_SHADER)
-                                 ? COMPAT_DECL_VERTEX
-                                 : (shader_type == GL_FRAGMENT_SHADER ? COMPAT_DECL_FRAGMENT : "");
+    int main_pos = prologue_buf[0] ? find_main_body_pos(src) : -1;
+    if (main_pos >= 0 && (size_t)main_pos < (size_t)insert) main_pos = -1;
+
     size_t prefix_len = (size_t)insert;
-    size_t add_len = strlen(COMPAT_DEFINES) + strlen(stage_decl) + strlen(COMPAT_FOG_STRUCT);
     size_t src_len = strlen(src);
+    size_t add_len = strlen(defines) + strlen(stage_decl_buf) + strlen(COMPAT_FOG_STRUCT);
+    if (main_pos >= 0) add_len += strlen(prologue_buf);
     GLchar* out = malloc(src_len + add_len + 1);
     if (!out) return NULL;
 
     size_t o = 0;
     memcpy(out + o, src, prefix_len);
     o += prefix_len;
-    memcpy(out + o, COMPAT_DEFINES, strlen(COMPAT_DEFINES));
-    o += strlen(COMPAT_DEFINES);
-    memcpy(out + o, stage_decl, strlen(stage_decl));
-    o += strlen(stage_decl);
+    memcpy(out + o, defines, strlen(defines));
+    o += strlen(defines);
+    memcpy(out + o, stage_decl_buf, strlen(stage_decl_buf));
+    o += strlen(stage_decl_buf);
     memcpy(out + o, COMPAT_FOG_STRUCT, strlen(COMPAT_FOG_STRUCT));
     o += strlen(COMPAT_FOG_STRUCT);
-    memcpy(out + o, src + prefix_len, src_len - prefix_len);
-    o += src_len - prefix_len;
+    size_t cursor = prefix_len;
+    if (main_pos >= 0) {
+        size_t mp = (size_t)main_pos;
+        memcpy(out + o, src + cursor, mp - cursor);
+        o += mp - cursor;
+        cursor = mp;
+        memcpy(out + o, prologue_buf, strlen(prologue_buf));
+        o += strlen(prologue_buf);
+    }
+    memcpy(out + o, src + cursor, src_len - cursor);
+    o += src_len - cursor;
     out[o] = 0;
     return out;
 }
@@ -453,11 +695,28 @@ typedef struct {
 static ltws_compat_uniform_cache_t ltws_compat_cache[32];
 static int ltws_compat_cache_count = 0;
 
+static void ltws_compat_cache_remove(GLuint program) {
+    for (int i = 0; i < ltws_compat_cache_count; i++) {
+        if (ltws_compat_cache[i].program == program) {
+            ltws_compat_cache_count--;
+            if (i != ltws_compat_cache_count) {
+                ltws_compat_cache[i] = ltws_compat_cache[ltws_compat_cache_count];
+            }
+            return;
+        }
+    }
+}
+
 static ltws_compat_uniform_cache_t* ltws_compat_cache_get(GLuint program) {
     for (int i = 0; i < ltws_compat_cache_count; i++) {
         if (ltws_compat_cache[i].program == program) return &ltws_compat_cache[i];
     }
-    if (ltws_compat_cache_count >= 32) return &ltws_compat_cache[0]; // 程序数量极少，兜底
+    if (ltws_compat_cache_count >= 32) {
+        // 程序数量极少；淘汰最旧条目而不是复用错误 program 的缓存位置。
+        memmove(&ltws_compat_cache[0], &ltws_compat_cache[1],
+                (size_t)(ltws_compat_cache_count - 1) * sizeof(ltws_compat_cache[0]));
+        ltws_compat_cache_count--;
+    }
     ltws_compat_uniform_cache_t* e = &ltws_compat_cache[ltws_compat_cache_count++];
     memset(e, 0, sizeof(*e));
     e->program = program;
@@ -503,6 +762,40 @@ void ltws_compat_upload_uniforms(GLuint program) {
     if (u->fog_mode >= 0) es3_functions.glUniform1i(u->fog_mode, fog_mode);
 }
 
+static bool ltws_shader_is_attached(GLuint shader) {
+    if (!current_context || current_context->program_map == NULL) return false;
+    unordered_map_iterator it;
+    if (!unordered_map_iterator_alloc_local(current_context->program_map, &it)) return false;
+    void* key = NULL;
+    void* value = NULL;
+    while (unordered_map_iterator_next(&it, &key, &value)) {
+        program_info_t* p = (program_info_t*)value;
+        if (p == NULL) continue;
+        for (size_t i = 0; i < p->attached_count; i++) {
+            if (p->attached_shaders[i] == shader) return true;
+        }
+    }
+    return false;
+}
+
+static GLuint ltws_find_last_attached_of_type(const program_info_t* p, GLenum type) {
+    if (p == NULL || current_context == NULL) return 0;
+    for (size_t i = p->attached_count; i > 0; i--) {
+        GLuint sh = p->attached_shaders[i - 1];
+        shader_info_t* si = unordered_map_get(current_context->shader_map, (void*)(uintptr_t)sh);
+        if (si != NULL && si->shader_type == type) return sh;
+    }
+    return 0;
+}
+
+static void ltws_reap_shader_if_pending(GLuint shader, shader_info_t* si) {
+    if (si == NULL || !si->delete_pending) return;
+    if (ltws_shader_is_attached(shader)) return;
+    unordered_map_remove(current_context->shader_map, (void*)(uintptr_t)shader);
+    if (si->source != NULL) free(si->source);
+    mempool_free(current_context->shader_info_pool, si);
+}
+
 GLuint glCreateProgram(void) {
     if(!current_context) return 0;
     GLuint phys_program = es3_functions.glCreateProgram();
@@ -520,11 +813,20 @@ GLuint glCreateProgram(void) {
 void glDeleteProgram(GLuint program) {
     if(!current_context) return;
     es3_functions.glDeleteProgram(program);
+    ltws_compat_cache_remove(program);
     program_info_t *old_programinfo = unordered_map_remove(current_context->program_map, (void*)program);
     if(old_programinfo == NULL) return;
     for(GLuint i = 0; i < MAX_DRAWBUFFERS; i++) {
         const GLchar* binding = old_programinfo->colorbindings[i];
         if(binding != NULL) free((void*)binding);
+    }
+    if(old_programinfo->attached_shaders != NULL) {
+        for(size_t i = 0; i < old_programinfo->attached_count; i++) {
+            GLuint sh = old_programinfo->attached_shaders[i];
+            shader_info_t* si = unordered_map_get(current_context->shader_map, (void*)(uintptr_t)sh);
+            ltws_reap_shader_if_pending(sh, si);
+        }
+        free(old_programinfo->attached_shaders);
     }
     mempool_free(current_context->program_info_pool, old_programinfo);
 }
@@ -534,10 +836,59 @@ void glAttachShader( 	GLuint program,
     if(!current_context) return;
     es3_functions.glAttachShader(program, shader);
     program_info_t* program_info = unordered_map_get(current_context->program_map, (void*)program);
-    shader_info_t* shader_info = unordered_map_get(current_context->shader_map, (void*)shader);
+    shader_info_t* shader_info = unordered_map_get(current_context->shader_map, (void*)(uintptr_t)shader);
     if(program_info == NULL || shader_info == NULL) return;
+    bool already = false;
+    for(size_t i = 0; i < program_info->attached_count; i++) {
+        if(program_info->attached_shaders[i] == shader) {
+            already = true;
+            break;
+        }
+    }
+    if(!already) {
+        if(program_info->attached_count == program_info->attached_capacity) {
+            size_t newcap = program_info->attached_capacity ? program_info->attached_capacity * 2 : 4;
+            GLuint* arr = (GLuint*)realloc(program_info->attached_shaders, newcap * sizeof(GLuint));
+            if(arr != NULL) {
+                program_info->attached_shaders = arr;
+                program_info->attached_capacity = newcap;
+            }
+        }
+        if(program_info->attached_count < program_info->attached_capacity) {
+            program_info->attached_shaders[program_info->attached_count++] = shader;
+        } else {
+            LTW_ERROR_PRINTF("LTWShdrWp: failed to grow attached shader list for program %u", program);
+        }
+    }
     if(shader_info->shader_type == GL_FRAGMENT_SHADER) program_info->frag_shader = shader;
     else if(shader_info->shader_type == GL_VERTEX_SHADER) program_info->vert_shader = shader;
+}
+
+void glDetachShader(GLuint program, GLuint shader) {
+    if(!current_context) return;
+    es3_functions.glDetachShader(program, shader);
+    program_info_t* program_info = unordered_map_get(current_context->program_map, (void*)program);
+    shader_info_t* shader_info = unordered_map_get(current_context->shader_map, (void*)(uintptr_t)shader);
+    if(program_info != NULL) {
+        for(size_t i = 0; i < program_info->attached_count; i++) {
+            if(program_info->attached_shaders[i] == shader) {
+                if(i + 1 < program_info->attached_count) {
+                    memmove(&program_info->attached_shaders[i],
+                            &program_info->attached_shaders[i + 1],
+                            (program_info->attached_count - i - 1) * sizeof(GLuint));
+                }
+                program_info->attached_count--;
+                break;
+            }
+        }
+        if(program_info->frag_shader == shader) {
+            program_info->frag_shader = ltws_find_last_attached_of_type(program_info, GL_FRAGMENT_SHADER);
+        }
+        if(program_info->vert_shader == shader) {
+            program_info->vert_shader = ltws_find_last_attached_of_type(program_info, GL_VERTEX_SHADER);
+        }
+    }
+    ltws_reap_shader_if_pending(shader, shader_info);
 }
 
 void glBindFragDataLocation( 	GLuint program,
@@ -546,38 +897,60 @@ void glBindFragDataLocation( 	GLuint program,
     if(!current_context) return;
     program_info_t *program_info = unordered_map_get(current_context->program_map, (void*)program);
     if(program_info == NULL || colorNumber >= MAX_DRAWBUFFERS) return;
-    // Insert binding name at the specific index
-    GLchar** pname = &program_info->colorbindings[colorNumber];
-    if(asprintf(pname, "%s", name) == -1) {
-        *pname = NULL;
+    // GL 语义：同一个 name 重新绑定到新的 colorNumber 时，旧的槽位解除绑定。
+    if(name != NULL) {
+        for(GLuint i = 0; i < MAX_DRAWBUFFERS; i++) {
+            if(i == colorNumber) continue;
+            if(program_info->colorbindings[i] != NULL &&
+               strcmp(program_info->colorbindings[i], name) == 0) {
+                free(program_info->colorbindings[i]);
+                program_info->colorbindings[i] = NULL;
+            }
+        }
     }
+    GLchar* old_binding = program_info->colorbindings[colorNumber];
+    if(name == NULL) {
+        if(old_binding != NULL) free(old_binding);
+        program_info->colorbindings[colorNumber] = NULL;
+        return;
+    }
+    GLchar* new_binding = NULL;
+    if(asprintf(&new_binding, "%s", name) == -1) {
+        new_binding = NULL;
+    }
+    if(old_binding != NULL) free(old_binding);
+    program_info->colorbindings[colorNumber] = new_binding;
 }
 
 void glGetShaderiv(GLuint shader, GLenum pname, GLint* params) {
     if(!current_context) return;
-    shader_info_t* shader_info = unordered_map_get(current_context->shader_map, (void*)shader);
-    if(shader_info != NULL && shader_info->shader_type == GL_FRAGMENT_SHADER && pname == GL_COMPILE_STATUS) {
-        // HACK: ignore compile results for frag shaders, as some drivers may not compile them without explicit fragouts
-        // (which we add at link-time)
-        *params = GL_TRUE;
-        return;
-    }
     es3_functions.glGetShaderiv(shader, pname, params);
 }
 
-static void insert_fragout_pos(char* source, int* size, const char* name, GLuint pos) {
-    if (!source || !size || !name) {
+static bool insert_fragout_pos(char** source, int* size, const char* name, GLuint pos) {
+    if (!source || !*source || !size || !name) {
         LTW_ERROR_PRINTF("LTWShdrWp: Invalid parameters in insert_fragout_pos (NULL pointer)");
-        return;
+        return false;
     }
     char src_string[256] = { 0 };
-    char dst_string[256] = { 0 };
-    snprintf(src_string, sizeof(src_string), "/* LTW INSERT LOCATION %s LTW */", name);
-    snprintf(dst_string, sizeof(dst_string), "layout(location = %u) ", pos);
-    char* result = gl4es_inplace_replace_simple(source, size, src_string, dst_string);
+    char dst_string[64] = { 0 };
+    int slen = snprintf(src_string, sizeof(src_string), "/* LTW INSERT LOCATION %s LTW */", name);
+    int dlen = snprintf(dst_string, sizeof(dst_string), "layout(location = %u) ", pos);
+    if(slen <= 0 || (size_t)slen >= sizeof(src_string) ||
+       dlen <= 0 || (size_t)dlen >= sizeof(dst_string)) {
+        LTW_ERROR_PRINTF("LTWShdrWp: fragment output binding name too long");
+        return false;
+    }
+    if(gl4es_countstring_simple(*source, src_string) <= 0) {
+        return false;
+    }
+    char* result = gl4es_inplace_replace_simple(*source, size, src_string, dst_string);
     if (!result) {
         LTW_ERROR_PRINTF("LTWShdrWp: gl4es_inplace_replace_simple failed in insert_fragout_pos");
+        return false;
     }
+    *source = result;
+    return true;
 }
 
 static void ltws_bind_compat_attribs(GLuint program) {
@@ -592,12 +965,20 @@ void glLinkProgram(GLuint program) {
     program_info_t* program_info = unordered_map_get(current_context->program_map, (void*)program);
     if(program_info != NULL) {
         bool compat = false;
-        if(program_info->vert_shader) {
-            shader_info_t* vs = unordered_map_get(current_context->shader_map, (void*)program_info->vert_shader);
+        for(size_t i = 0; i < program_info->attached_count; i++) {
+            GLuint sh = program_info->attached_shaders[i];
+            shader_info_t* si = unordered_map_get(current_context->shader_map, (void*)(uintptr_t)sh);
+            if(si != NULL && si->compat) {
+                compat = true;
+                break;
+            }
+        }
+        if(!compat && program_info->vert_shader) {
+            shader_info_t* vs = unordered_map_get(current_context->shader_map, (void*)(uintptr_t)program_info->vert_shader);
             if(vs != NULL && vs->compat) compat = true;
         }
-        if(program_info->frag_shader) {
-            shader_info_t* fs = unordered_map_get(current_context->shader_map, (void*)program_info->frag_shader);
+        if(!compat && program_info->frag_shader) {
+            shader_info_t* fs = unordered_map_get(current_context->shader_map, (void*)(uintptr_t)program_info->frag_shader);
             if(fs != NULL && fs->compat) compat = true;
         }
         program_info->compat = compat;
@@ -607,7 +988,17 @@ void glLinkProgram(GLuint program) {
         // Don't have any fragment shader to patch the locations in, fall through.
         goto fallthrough;
     }
-    shader_info_t *shader = unordered_map_get(current_context->shader_map, (void*)program_info->frag_shader);
+    bool has_binding = false;
+    for(GLuint i = 0; i < MAX_DRAWBUFFERS; i++) {
+        if(program_info->colorbindings[i] != NULL) {
+            has_binding = true;
+            break;
+        }
+    }
+    if(!has_binding) {
+        goto fallthrough;
+    }
+    shader_info_t *shader = unordered_map_get(current_context->shader_map, (void*)(uintptr_t)program_info->frag_shader);
     if(shader == NULL || shader->source == NULL) {
         LTW_ERROR_PRINTF("LTWShdrWp: failed to patch frag data location due to missing shader source");
         goto fallthrough;
@@ -628,14 +1019,13 @@ void glLinkProgram(GLuint program) {
     for(GLuint i = 0; i < MAX_DRAWBUFFERS; i++) {
         const char* colorbind = program_info->colorbindings[i];
         if(colorbind == NULL) continue;
-        insert_fragout_pos(new_source, &nsrc_size, colorbind, i);
-        changesMade = true;
+        if(insert_fragout_pos(&new_source, &nsrc_size, colorbind, i)) {
+            changesMade = true;
+        }
     }
     if(!changesMade) {
         free(new_source);
         goto fallthrough;
-    }else {
-        //printf("\n\n\nShader Result POST PATCH\n%s\n\n\n", new_source);
     }
     const GLchar* const_source = (const GLchar*)new_source;
     GLuint patched_shader = es3_functions.glCreateShader(GL_FRAGMENT_SHADER);
@@ -646,28 +1036,39 @@ void glLinkProgram(GLuint program) {
     }
     es3_functions.glShaderSource(patched_shader, 1, &const_source, NULL);
     es3_functions.glCompileShader(patched_shader);
-    free(new_source);
-    GLint compileStatus;
+    GLint compileStatus = GL_FALSE;
     es3_functions.glGetShaderiv(patched_shader, GL_COMPILE_STATUS, &compileStatus);
     if(compileStatus != GL_TRUE) {
-        GLint logSize;
+        GLint logSize = 0;
         es3_functions.glGetShaderiv(patched_shader, GL_INFO_LOG_LENGTH, &logSize);
         if(logSize > 0) {
-            GLchar* log = (GLchar*)malloc(logSize + 1);
+            GLchar* log = (GLchar*)malloc((size_t)logSize + 1);
             if(log) {
                 es3_functions.glGetShaderInfoLog(patched_shader, logSize, NULL, log);
-                LTW_ERROR_PRINTF("LTWShdrWp: failed to compile patched fragment shader, using default. Log:\n\n%s\n\nShader content:\n\n%s\n\n", log, const_source);
+                log[logSize] = 0;
+                LTW_ERROR_PRINTF("LTWShdrWp: failed to compile patched fragment shader, using original. Log:\n\n%s\n\nShader content:\n\n%s\n\n", log, new_source);
                 free(log);
             }
         }
         es3_functions.glDeleteShader(patched_shader);
+        free(new_source);
         goto fallthrough;
     }
+    // 临时用打过补丁的 fragment shader 链接；无论成功与否都恢复原 shader 挂载，
+    // 避免重复 glLinkProgram 时原始 shader 被反复 detach / 补丁 shader 累积。
     es3_functions.glDetachShader(program, program_info->frag_shader);
     es3_functions.glAttachShader(program, patched_shader);
     es3_functions.glLinkProgram(program);
+    GLint linkStatus = GL_FALSE;
+    es3_functions.glGetProgramiv(program, GL_LINK_STATUS, &linkStatus);
+    es3_functions.glDetachShader(program, patched_shader);
+    es3_functions.glAttachShader(program, program_info->frag_shader);
     es3_functions.glDeleteShader(patched_shader);
-    return;
+    free(new_source);
+    if(linkStatus == GL_TRUE) {
+        return;
+    }
+    LTW_ERROR_PRINTF("LTWShdrWp: link with patched fragment shader failed, retrying with original");
     fallthrough:
     es3_functions.glLinkProgram(program);
 }
@@ -690,9 +1091,22 @@ GLuint glCreateShader(GLenum shaderType) {
 
 void glDeleteShader(GLuint shader) {
     if(!current_context) return;
+    shader_info_t * old_shaderinfo = unordered_map_get(current_context->shader_map, (void*)(uintptr_t)shader);
+    if(old_shaderinfo == NULL) {
+        es3_functions.glDeleteShader(shader);
+        return;
+    }
+    if(old_shaderinfo->delete_pending) {
+        return;
+    }
     es3_functions.glDeleteShader(shader);
-    shader_info_t * old_shaderinfo = unordered_map_remove(current_context->shader_map, (void*)shader);
-    if(old_shaderinfo == NULL) return;
+    if(ltws_shader_is_attached(shader)) {
+        // GL 语义：已 attach 的 shader 延迟到最后一个 program detach/delete 时销毁；
+        // 保留 shader_info/source，保证 glLinkProgram 仍可读取源码打补丁。
+        old_shaderinfo->delete_pending = true;
+        return;
+    }
+    unordered_map_remove(current_context->shader_map, (void*)(uintptr_t)shader);
     if(old_shaderinfo->source != NULL) free((void*)old_shaderinfo->source);
     mempool_free(current_context->shader_info_pool, old_shaderinfo);
 }
@@ -746,6 +1160,7 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const*string, co
     target_string[target_length] = 0;
 
     // GLSL 1.20 固定管线内建兼容：必须在进入优化器之前改写（见函数注释）。
+    shader_info->compat = false;
     GLchar* compat_source = rewrite_compat_builtins(target_string, shader_info->shader_type);
     if(compat_source != NULL) {
         free(target_string);
@@ -826,7 +1241,7 @@ void glShaderSourceARB(GLhandleARB shaderObj, GLsizei count, const GLcharARB **s
 }
 void glCompileShaderARB(GLhandleARB shaderObj) { glCompileShader((GLuint)shaderObj); }
 void glAttachObjectARB(GLhandleARB containerObj, GLhandleARB obj) { glAttachShader((GLuint)containerObj, (GLuint)obj); }
-void glDetachObjectARB(GLhandleARB containerObj, GLhandleARB obj) { es3_functions.glDetachShader((GLuint)containerObj, (GLuint)obj); }
+void glDetachObjectARB(GLhandleARB containerObj, GLhandleARB obj) { glDetachShader((GLuint)containerObj, (GLuint)obj); }
 void glLinkProgramARB(GLhandleARB programObj) { glLinkProgram((GLuint)programObj); }
 void glUseProgramObjectARB(GLhandleARB programObj) { glUseProgram((GLuint)programObj); }
 void glValidateProgramARB(GLhandleARB programObj) { es3_functions.glValidateProgram((GLuint)programObj); }

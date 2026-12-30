@@ -19,35 +19,11 @@
 #include "debug.h"
 #include <stdio.h>
 
-static GLint pick_depth_internalformat(GLenum* type, bool* convert) {
-    switch (*type) {
-        case GL_UNSIGNED_SHORT:
-        case GL_UNSIGNED_INT:
-            return GL_DEPTH_COMPONENT16;
-        case GL_FLOAT:
-            return GL_DEPTH_COMPONENT32F;
-        default:
-            *convert = true;
-            *type = GL_UNSIGNED_SHORT;
-            return GL_DEPTH_COMPONENT16;
-    }
-}
-
-static GLint pick_depth_stencil_internalformat(GLenum* type, bool* convert) {
-    switch (*type) {
-        case GL_UNSIGNED_INT_24_8:
-            return GL_DEPTH24_STENCIL8;
-        case GL_FLOAT_32_UNSIGNED_INT_24_8_REV:
-            return GL_DEPTH32F_STENCIL8;
-        default:
-            *convert = true;
-            *type = GL_UNSIGNED_INT_24_8;
-            return GL_DEPTH24_STENCIL8;
-    }
-}
-
-static GLint pick_red_internalformat(GLenum* type, bool* convert) {
-    switch(*type) {
+// 单通道/双通道/三通道/四通道 unsized 格式按源数据类型选择 GLES3 内部格式。
+// 这里不修改 type：data 非空时驱动按 type 读取原始像素数据，若改 type 而不做
+// CPU 转换会把数据解释错，甚至越界读取。
+static GLint pick_red_internalformat(GLenum type, bool* unsupported) {
+    switch(type) {
         case GL_BYTE:
             return GL_R8_SNORM;
         case GL_UNSIGNED_BYTE:
@@ -57,14 +33,13 @@ static GLint pick_red_internalformat(GLenum* type, bool* convert) {
         case GL_FLOAT:
             return GL_R32F;
         default:
-            *convert = true;
-            *type = GL_UNSIGNED_BYTE;
+            *unsupported = true;
             return GL_R8;
     }
 }
 
-static GLint pick_rg_internalformat(GLenum* type, bool* convert) {
-    switch(*type) {
+static GLint pick_rg_internalformat(GLenum type, bool* unsupported) {
+    switch(type) {
         case GL_BYTE:
             return GL_RG8_SNORM;
         case GL_UNSIGNED_BYTE:
@@ -74,9 +49,65 @@ static GLint pick_rg_internalformat(GLenum* type, bool* convert) {
         case GL_FLOAT:
             return GL_RG32F;
         default:
-            *convert = true;
-            *type = GL_UNSIGNED_BYTE;
+            *unsupported = true;
             return GL_RG8;
+    }
+}
+
+static GLint pick_rgb_internalformat(GLenum type, bool* unsupported) {
+    switch(type) {
+        case GL_BYTE:
+            return GL_RGB8_SNORM;
+        case GL_UNSIGNED_BYTE:
+            return GL_RGB8;
+        case GL_HALF_FLOAT:
+            return GL_RGB16F;
+        case GL_FLOAT:
+            return GL_RGB32F;
+        default:
+            *unsupported = true;
+            return GL_RGB8;
+    }
+}
+
+static GLint pick_rgba_internalformat(GLenum type, bool* unsupported) {
+    switch(type) {
+        case GL_BYTE:
+            return GL_RGBA8_SNORM;
+        case GL_UNSIGNED_BYTE:
+            return GL_RGBA8;
+        case GL_HALF_FLOAT:
+            return GL_RGBA16F;
+        case GL_FLOAT:
+            return GL_RGBA32F;
+        default:
+            *unsupported = true;
+            return GL_RGBA8;
+    }
+}
+
+static GLint pick_depth_internalformat(GLenum type, bool* unsupported) {
+    switch (type) {
+        case GL_UNSIGNED_SHORT:
+        case GL_UNSIGNED_INT:
+            return GL_DEPTH_COMPONENT16;
+        case GL_FLOAT:
+            return GL_DEPTH_COMPONENT32F;
+        default:
+            *unsupported = true;
+            return GL_DEPTH_COMPONENT16;
+    }
+}
+
+static GLint pick_depth_stencil_internalformat(GLenum type, bool* unsupported) {
+    switch (type) {
+        case GL_UNSIGNED_INT_24_8:
+            return GL_DEPTH24_STENCIL8;
+        case GL_FLOAT_32_UNSIGNED_INT_24_8_REV:
+            return GL_DEPTH32F_STENCIL8;
+        default:
+            *unsupported = true;
+            return GL_DEPTH24_STENCIL8;
     }
 }
 
@@ -92,7 +123,32 @@ void pick_format(GLint *internalformat, GLenum* type, GLenum* format) {
         // 字体纹理用它上传（单通道 alpha 字形）。映射为 GL_R8（GLES 3.0
         // 支持），shader 采样时把 R 通道当 alpha 用（见 fixed_pipeline）。
         case GL_ALPHA:
+        case GL_ALPHA4:
+        case GL_ALPHA8:
+        case GL_ALPHA12:
+        case GL_ALPHA16:
+        case GL_LUMINANCE:
+        case GL_LUMINANCE4:
+        case GL_LUMINANCE8:
+        case GL_LUMINANCE12:
+        case GL_LUMINANCE16:
+        case GL_INTENSITY:
+        case GL_INTENSITY4:
+        case GL_INTENSITY8:
+        case GL_INTENSITY12:
+        case GL_INTENSITY16:
+        case GL_RED:
             *internalformat = GL_R8;
+            break;
+        case GL_LUMINANCE_ALPHA:
+        case GL_LUMINANCE4_ALPHA4:
+        case GL_LUMINANCE6_ALPHA2:
+        case GL_LUMINANCE8_ALPHA8:
+        case GL_LUMINANCE12_ALPHA4:
+        case GL_LUMINANCE12_ALPHA12:
+        case GL_LUMINANCE16_ALPHA16:
+        case GL_RG:
+            *internalformat = GL_RG8;
             break;
         // Always use 32-bit float depth for GL_DEPTH_COMPONENT, because the 16-bit depth buffer
         // causes z-fighting in the distance
@@ -137,6 +193,16 @@ void pick_format(GLint *internalformat, GLenum* type, GLenum* format) {
         case GL_RGB8UI:
             *internalformat = GL_RGB8;
             break;
+        // 其它桌面遗留的 sized RGB/RGBA 格式在 GLES3 中不存在。
+        case GL_R3_G3_B2:
+        case GL_RGB4:
+        case GL_RGB5:
+        case GL_RGB10:
+            *internalformat = GL_RGB8;
+            break;
+        case GL_RGBA2:
+            *internalformat = GL_RGBA8;
+            break;
     }
 
     // GLES 3.2 format table
@@ -144,9 +210,6 @@ void pick_format(GLint *internalformat, GLenum* type, GLenum* format) {
         // Unsized formats. In this case we always prefer the "byte" versions of them (meaning 32bit/24bit color)
         case GL_RGB: *format=GL_RGB; *type = GL_UNSIGNED_BYTE; break;
         case GL_RGBA: *format=GL_RGBA; *type = GL_UNSIGNED_BYTE; break;
-        case GL_LUMINANCE_ALPHA: *format=GL_LUMINANCE_ALPHA; *type = GL_UNSIGNED_BYTE; break;
-        case GL_LUMINANCE: *format=GL_LUMINANCE; *type = GL_UNSIGNED_BYTE; break;
-        case GL_ALPHA: *format=GL_RED; *type = GL_UNSIGNED_BYTE; break;
         // Sized Formats
         case GL_R8: *format=GL_RED; *type=GL_UNSIGNED_BYTE; break;
         case GL_R8_SNORM: *format=GL_RED; *type=GL_BYTE; break;
@@ -205,67 +268,118 @@ void pick_format(GLint *internalformat, GLenum* type, GLenum* format) {
         case GL_DEPTH32F_STENCIL8: *format = GL_DEPTH_STENCIL; *type = GL_FLOAT_32_UNSIGNED_INT_24_8_REV; break;
         case GL_STENCIL_INDEX8: *format = GL_STENCIL_INDEX; *type = GL_UNSIGNED_BYTE; break;
         default:
-            printf("LTW: pick_format fallthrough: %x\n", *internalformat);
+            LTW_ERROR_PRINTF("LTW: pick_format fallthrough: %x", *internalformat);
     }
 
 }
 
+static GLuint format_cache_hash(GLint internalformat, GLenum type, GLenum format) {
+    GLuint hash = (GLuint)internalformat * 2654435761u;
+    hash ^= (GLuint)type * 2246822519u;
+    hash ^= (GLuint)format * 3266489917u;
+    return hash % FORMAT_CACHE_SIZE;
+}
 
 INTERNAL void pick_internalformat(GLint *internalformat, GLenum* type, GLenum* format, GLvoid const** data) {
-    // 检查缓存
-    if(current_context && *data == NULL) {
-        // 使用简单的哈希来查找缓存
-        GLuint hash = ((GLuint)*internalformat ^ (GLuint)*type) % FORMAT_CACHE_SIZE;
-        format_cache_entry_t* cache = &current_context->format_cache[hash];
-        if(cache->valid && cache->internalformat == *internalformat && cache->type == *type) {
-            // 缓存命中
-            *internalformat = cache->internalformat;
-            *type = cache->type;
-            *format = cache->format;
-            return;
-        }
-    }
-
     if(*data == NULL) {
-        // Appears that desktop GL completely discards type and format without data. Pick a correct (sized if unsized is unavailable)
-        // format for the d
-        pick_format(internalformat, type, format);
-        // 更新缓存
         if(current_context) {
-            GLuint hash = ((GLuint)*internalformat ^ (GLuint)*type) % FORMAT_CACHE_SIZE;
+            GLuint hash = format_cache_hash(*internalformat, *type, *format);
             format_cache_entry_t* cache = &current_context->format_cache[hash];
+            if(cache->valid &&
+               cache->in_internalformat == *internalformat &&
+               cache->in_type == *type &&
+               cache->in_format == *format) {
+                *internalformat = cache->internalformat;
+                *type = cache->type;
+                *format = cache->format;
+                return;
+            }
+            GLint in_internalformat = *internalformat;
+            GLenum in_type = *type;
+            GLenum in_format = *format;
+            pick_format(internalformat, type, format);
+            cache->in_internalformat = in_internalformat;
+            cache->in_type = in_type;
+            cache->in_format = in_format;
             cache->internalformat = *internalformat;
             cache->type = *type;
             cache->format = *format;
             cache->valid = true;
+        } else {
+            pick_format(internalformat, type, format);
         }
         return;
     }
+
     // Compared to OpenGL ES, desktop OpenGL implicitly supports way more depth/RGB formats without explicit sizing.
     // This function converts appropriate unsized formats to sized ones according to the type.
-    bool convert_data = false;
+    // data 非空时绝不能在未做 CPU 转换的情况下改写 type，否则驱动会按错误类型读取原始数据。
+    bool unsupported = false;
     switch (*internalformat) {
         case GL_DEPTH_COMPONENT32:
-            // Select the equivalent type (32f for float, 24 for int)
+            // Select the equivalent type (32f for float, 24 for int, 16 for short)
             if(*type == GL_FLOAT) {
                 *internalformat = GL_DEPTH_COMPONENT32F;
+            } else if(*type == GL_UNSIGNED_INT) {
+                *internalformat = GL_DEPTH_COMPONENT24;
+            } else if(*type == GL_UNSIGNED_SHORT) {
+                *internalformat = GL_DEPTH_COMPONENT16;
             } else {
                 *internalformat = GL_DEPTH_COMPONENT24;
-                if(*type != GL_UNSIGNED_INT) convert_data = true;
-                *type = GL_UNSIGNED_INT;
+                unsupported = true;
             }
             break;
         case GL_DEPTH_COMPONENT:
-            *internalformat =  pick_depth_internalformat(type, &convert_data);
+            *internalformat = pick_depth_internalformat(*type, &unsupported);
             break;
         case GL_DEPTH_STENCIL:
-            *internalformat = pick_depth_stencil_internalformat(type, &convert_data);
+            *internalformat = pick_depth_stencil_internalformat(*type, &unsupported);
             break;
         case GL_RED:
-            *internalformat = pick_red_internalformat(type, &convert_data);
+        // 桌面/GLES1.x 遗留单通道格式（GL_ALPHA/GL_LUMINANCE/GL_INTENSITY 及其
+        // sized 变体）。swizzle_process_upload 已把上传 format 转成 GL_RED。
+        case GL_ALPHA:
+        case GL_ALPHA4:
+        case GL_ALPHA8:
+        case GL_ALPHA12:
+        case GL_ALPHA16:
+        case GL_LUMINANCE:
+        case GL_LUMINANCE4:
+        case GL_LUMINANCE8:
+        case GL_LUMINANCE12:
+        case GL_LUMINANCE16:
+        case GL_INTENSITY:
+        case GL_INTENSITY4:
+        case GL_INTENSITY8:
+        case GL_INTENSITY12:
+        case GL_INTENSITY16:
+            *internalformat = pick_red_internalformat(*type, &unsupported);
             break;
         case GL_RG:
-            *internalformat = pick_rg_internalformat(type, &convert_data);
+        // 双通道遗留格式，上传 format 已转成 GL_RG。
+        case GL_LUMINANCE_ALPHA:
+        case GL_LUMINANCE4_ALPHA4:
+        case GL_LUMINANCE6_ALPHA2:
+        case GL_LUMINANCE8_ALPHA8:
+        case GL_LUMINANCE12_ALPHA4:
+        case GL_LUMINANCE12_ALPHA12:
+        case GL_LUMINANCE16_ALPHA16:
+            *internalformat = pick_rg_internalformat(*type, &unsupported);
+            break;
+        // 桌面遗留 sized RGB/RGBA 格式，GLES3 没有对应 normalized 16-bit 格式；
+        // 常见 UNSIGNED_BYTE/FLOAT 数据按类型映射到 GLES3 支持的 sized 格式。
+        case GL_R3_G3_B2:
+        case GL_RGB4:
+        case GL_RGB5:
+        case GL_RGB10:
+        case GL_RGB12:
+        case GL_RGB16:
+            *internalformat = pick_rgb_internalformat(*type, &unsupported);
+            break;
+        case GL_RGBA2:
+        case GL_RGBA12:
+        case GL_RGBA16:
+            *internalformat = pick_rgba_internalformat(*type, &unsupported);
             break;
         // Desktop OpenGL specifies integer color formats with a regular format and
         // a sized internal format.
@@ -303,63 +417,14 @@ INTERNAL void pick_internalformat(GLint *internalformat, GLenum* type, GLenum* f
             *format = GL_RGBA_INTEGER;
             break;
         default:
-            if(*data != NULL) break;
-            bool _signed = false;
-            // Pray that EXT_color_buffer_float exists on target if the float versions of the textures are used on framebuffers
-            switch(*format) {
-                case GL_RGB:
-                    switch (*type) {
-                        case GL_FLOAT:
-                        case GL_HALF_FLOAT:
-                            *internalformat = GL_R11F_G11F_B10F;
-                            return;
-                        case GL_UNSIGNED_SHORT:
-                        case GL_UNSIGNED_BYTE:
-                        case GL_UNSIGNED_INT:
-                        case GL_SHORT:
-                        case GL_BYTE:
-                        case GL_INT:
-                            if(*internalformat == GL_RGB16 || *internalformat == GL_RGB12 || *internalformat == GL_RGB10) {
-                                // Color renderable 16 bit RGB integer formats don't exist on GLES
-                                *internalformat = GL_R11F_G11F_B10F;
-                                *type = GL_FLOAT;
-                                return;
-                            }
-
-                    }
-
-                    break;
-                case GL_RGBA:
-                    switch(*type) {
-                        case GL_FLOAT:
-                            *internalformat = GL_RGBA32F;
-                            return;
-                        case GL_HALF_FLOAT:
-                            *internalformat = GL_RGBA16F;
-                            return;
-                        case GL_SHORT:
-                        case GL_BYTE:
-                        case GL_INT:
-                            _signed = true;
-                        case GL_UNSIGNED_SHORT:
-                        case GL_UNSIGNED_BYTE:
-                        case GL_UNSIGNED_INT:
-                            if(*internalformat == GL_RGBA16 || *internalformat == GL_RGBA12) {
-                                *format = GL_RGBA_INTEGER;
-                                if(_signed) {
-                                    *internalformat = GL_RGBA16I;
-                                    *type = GL_SHORT;
-                                }else {
-                                    *internalformat = GL_RGBA16UI;
-                                    *type = GL_UNSIGNED_SHORT;
-                                }
-                                return;
-                            }
-                    }
-            }
             break;
     }
-    if(*data != NULL && convert_data) {
-        LTW_ERROR_PRINTF("LTW: we don't support format conversion at the moment. Sorry!");
+    if(unsupported) {
+        static bool warned = false;
+        if(!warned) {
+            warned = true;
+            LTW_ERROR_PRINTF("LTW: unsupported texture format conversion (internal=0x%x format=0x%x type=0x%x), passing through without type conversion",
+                             (unsigned)*internalformat, (unsigned)*format, (unsigned)*type);
+        }
     }
 }
