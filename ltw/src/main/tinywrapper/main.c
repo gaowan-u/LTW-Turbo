@@ -292,29 +292,42 @@ void glTexParameteri( 	GLenum target,
     es3_functions.glTexParameteri(target, pname, param);
 }
 
+// glTexParameterfv/iv 的指针按 pname 可能是标量（1 个）或四分量（如
+// GL_TEXTURE_SWIZZLE_RGBA / GL_TEXTURE_BORDER_COLOR），不能固定拷贝 4 个元素。
+static int tex_parameter_value_count(GLenum pname) {
+    switch(pname) {
+        case GL_TEXTURE_SWIZZLE_RGBA:
+        case GL_TEXTURE_BORDER_COLOR:
+            return 4;
+        default:
+            return 1;
+    }
+}
 void glTexParameterfv( 	GLenum target,
                           GLenum pname,
                           const GLfloat * params) {
-    if(!current_context) return;
+    if(!current_context || !params) return;
     if(!filter_params_integer(target, pname, (GLint)*params)) return;
     if(!filter_params_float(target, pname, *params)) return;
-    GLfloat sanitized[4];
-    memcpy(sanitized, params, 4 * sizeof(GLfloat));
+    int count = tex_parameter_value_count(pname);
+    GLfloat sanitized[4] = {0};
+    memcpy(sanitized, params, (size_t)count * sizeof(GLfloat));
     if(pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T || pname == GL_TEXTURE_WRAP_R) {
-        for(int i = 0; i < 4; i++) sanitized[i] = (GLfloat)sanitize_texparam_value(pname, (GLint)sanitized[i]);
+        for(int i = 0; i < count; i++) sanitized[i] = (GLfloat)sanitize_texparam_value(pname, (GLint)sanitized[i]);
     }
     es3_functions.glTexParameterfv(target, pname, sanitized);
 }
 void glTexParameteriv( 	GLenum target,
                           GLenum pname,
                           const GLint * params) {
-    if(!current_context) return;
+    if(!current_context || !params) return;
     if(!filter_params_integer(target, pname, *params)) return;
     if(!filter_params_float(target, pname, (GLfloat)*params)) return;
-    GLint sanitized[4];
-    memcpy(sanitized, params, 4 * sizeof(GLint));
+    int count = tex_parameter_value_count(pname);
+    GLint sanitized[4] = {0};
+    memcpy(sanitized, params, (size_t)count * sizeof(GLint));
     if(pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T || pname == GL_TEXTURE_WRAP_R) {
-        for(int i = 0; i < 4; i++) sanitized[i] = sanitize_texparam_value(pname, sanitized[i]);
+        for(int i = 0; i < count; i++) sanitized[i] = sanitize_texparam_value(pname, sanitized[i]);
     }
     swizzle_process_swizzle_param(target, pname, (const GLenum*)sanitized);
     es3_functions.glTexParameteriv(target, pname, sanitized);

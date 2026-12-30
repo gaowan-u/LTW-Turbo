@@ -481,7 +481,7 @@ static int fp_doublev_count(GLenum pname) {
 }
 void glGetDoublev(GLenum pname, GLdouble* params) {
     if(!current_context || !params) return;
-    GLfloat tmp[FP_MATRIX_SIZE];
+    GLfloat tmp[FP_MATRIX_SIZE] = {0};
     bool is_matrix = fp_get_matrix(pname, tmp);
     if(!is_matrix && !fp_query_fixed_state_float(pname, tmp)) {
         es3_functions.glGetFloatv(pname, tmp);
@@ -492,10 +492,24 @@ void glGetDoublev(GLenum pname, GLdouble* params) {
     for(int i = 0; i < count; i++) params[i] = (GLdouble)tmp[i];
 }
 void glGetBooleanv(GLenum pname, GLboolean* params) {
-    if(!current_context) return;
-    GLint tmp = 0;
-    if(!fp_query_fixed_state_int(pname, &tmp)) {
-        es3_functions.glGetIntegerv(pname, &tmp);
+    if(!current_context || !params) return;
+    GLint iv = 0;
+    if(fp_query_fixed_state_int(pname, &iv)) {
+        *params = iv ? GL_TRUE : GL_FALSE;
+        return;
     }
-    *params = tmp ? GL_TRUE : GL_FALSE;
+    // 矩阵和固定管线浮点状态由 LTW 跟踪；其余（含 GL_VIEWPORT 等数组查询）
+    // 直接交给驱动，避免用单个 GLint 接收数组导致栈越界。
+    GLfloat fv[FP_MATRIX_SIZE];
+    if(fp_get_matrix(pname, fv)) {
+        for(int i = 0; i < FP_MATRIX_SIZE; i++) {
+            params[i] = fv[i] != 0.0f ? GL_TRUE : GL_FALSE;
+        }
+        return;
+    }
+    if(fp_query_fixed_state_float(pname, fv)) {
+        *params = fv[0] != 0.0f ? GL_TRUE : GL_FALSE;
+        return;
+    }
+    es3_functions.glGetBooleanv(pname, params);
 }

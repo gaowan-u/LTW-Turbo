@@ -46,7 +46,6 @@ typedef struct {
     GLuint color_levels[MAX_FBTARGETS];
     GLuint color_layers[MAX_FBTARGETS];
     GLenum virt_drawbuffers[MAX_DRAWBUFFERS];
-    GLenum phys_drawbuffers[MAX_DRAWBUFFERS];
     GLsizei nbuffers;
 } framebuffer_t;
 

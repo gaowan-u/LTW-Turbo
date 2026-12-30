@@ -14,6 +14,7 @@
 #include "proc.h"
 #include "egl.h"
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "swizzle.h"
@@ -70,11 +71,27 @@ static void buffer_copier_release(GLenum target, GLint level, GLint x, GLint y, 
     es3_functions.glBindFramebuffer(GL_READ_FRAMEBUFFER, current_context->read_framebuffer);
 }
 
+// 计算 4 字节/像素上传或读回的字节数，拒绝非正尺寸与乘法溢出。
+static bool bgra_rev_byte_count(GLsizei w, GLsizei h, size_t* out_bytes) {
+    if(!out_bytes || w <= 0 || h <= 0) return false;
+    size_t uw = (size_t)w;
+    size_t uh = (size_t)h;
+    if(uw > SIZE_MAX / 4 || uh > (SIZE_MAX / 4) / uw) return false;
+    *out_bytes = uw * uh * 4;
+    return true;
+}
+
 // MathCode: 把 GLES 的 RGBA/UNSIGNED_BYTE 读回结果转换成 MC 截图用的
 // BGRA+UNSIGNED_INT_8_8_8_8_REV 内存布局（即 Java ARGB 整数）。
 static bool bgra_rev_readback(GLint x, GLint y, GLsizei w, GLsizei h, void* data) {
-    if(!current_context || !data || w <= 0 || h <= 0) return false;
-    unsigned char* tmp = (unsigned char*)malloc((size_t)w * (size_t)h * 4);
+    if(!current_context || !data) return false;
+    size_t bytes = 0;
+    if(!bgra_rev_byte_count(w, h, &bytes)) {
+        LTW_ERROR_PRINTF("LTW: BGRA+REV readback invalid size (w=%d h=%d)", w, h);
+        return false;
+    }
+    // 先清零，驱动读回失败时不会把未初始化堆内容复制给调用方。
+    unsigned char* tmp = (unsigned char*)calloc(1, bytes);
     if(!tmp) {
         LTW_ERROR_PRINTF("LTW: BGRA+REV readback malloc failed");
         return false;
@@ -85,7 +102,8 @@ static bool bgra_rev_readback(GLint x, GLint y, GLsizei w, GLsizei h, void* data
         LTW_ERROR_PRINTF("LTW: BGRA+REV glReadPixels err 0x%x (w=%d h=%d)", read_err, w, h);
     }
     unsigned char* out = (unsigned char*)data;
-    for(size_t i = 0; i < (size_t)w * (size_t)h; ++i) {
+    size_t pixel_count = bytes / 4;
+    for(size_t i = 0; i < pixel_count; ++i) {
         out[i * 4 + 0] = tmp[i * 4 + 2];
         out[i * 4 + 1] = tmp[i * 4 + 1];
         out[i * 4 + 2] = tmp[i * 4 + 0];
@@ -112,9 +130,14 @@ void glGetTexImage( 	GLenum target,
                          type == GL_INT || type == GL_FLOAT));
     if(!bgra_rev && !rgba_direct) goto unsupported;
     framebuffer_copier_t* copier = &current_context->framebuffer_copier;
-    GLint texture;
-    es3_functions.glGetIntegerv(get_textarget_query_param(target), &texture);
-    GLint old_read_fb;
+    GLenum texture_query = get_textarget_query_param(target);
+    if(texture_query == GL_NONE) {
+        LTW_ERROR_PRINTF("LTW: glGetTexImage unsupported target 0x%x", target);
+        return;
+    }
+    GLint texture = 0;
+    es3_functions.glGetIntegerv(texture_query, &texture);
+    GLint old_read_fb = 0;
     es3_functions.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &old_read_fb);
     es3_functions.glBindFramebuffer(GL_READ_FRAMEBUFFER, copier->tempfb);
     // MathCode: tempfb 同时被深度拷贝路径（buffer_copier_store/release）复用，
@@ -126,7 +149,7 @@ void glGetTexImage( 	GLenum target,
     es3_functions.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
     es3_functions.glFramebufferRenderbuffer(GL_READ_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
     es3_functions.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, texture, level);
-    GLint w, h;
+    GLint w = 0, h = 0;
     if(texture != 0) {
         es3_functions.glGetTexLevelParameteriv(target, level, GL_TEXTURE_WIDTH, &w);
         es3_functions.glGetTexLevelParameteriv(target, level, GL_TEXTURE_HEIGHT, &h);
@@ -161,6 +184,13 @@ void glGetTexImage( 	GLenum target,
     }
     if(!pixels) {
         LTW_ERROR_PRINTF("LTW: glGetTexImage called with NULL pixels");
+        es3_functions.glFramebufferRenderbuffer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, 0);
+        es3_functions.glBindFramebuffer(GL_READ_FRAMEBUFFER, old_read_fb);
+        return;
+    }
+    if(w <= 0 || h <= 0) {
+        LTW_ERROR_PRINTF("LTW: glGetTexImage invalid dimensions (w=%d h=%d target=0x%x tex=%u)",
+                         w, h, target, texture);
         es3_functions.glFramebufferRenderbuffer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, 0);
         es3_functions.glBindFramebuffer(GL_READ_FRAMEBUFFER, old_read_fb);
         return;
@@ -212,8 +242,12 @@ void glTexSubImage2D(GLenum target,
     if(!current_context) return;
     fp_flush_immediate_batch();
     // MathCode: 云黑闪诊断——lightmap 纹理（16x16 RGBA）每 tick 重传，
-    // dump 首行亮度值验证 tick 上传内容是否异常
-    if(ltw_config_get_bool("lightmapTrace", false) && width == 16 && height == 16 && data) {
+    // dump 首行亮度值验证 tick 上传内容是否异常。仅对 4 字节/像素格式读取，
+    // 避免单通道/三通道上传时越界访问 p[1023]。
+    bool trace_lm_format = (format == GL_RGBA || format == GL_BGRA_EXT) &&
+                           (type == GL_UNSIGNED_BYTE || type == 0x8367);
+    if(ltw_config_get_bool("lightmapTrace", false) && trace_lm_format &&
+       width == 16 && height == 16 && data) {
         const unsigned char* p = (const unsigned char*)data;
         // 首像素(0,0)与末像素(15,15)（BGRA，每像素 4B；pixel15 = off60，
         // pixel255 = off1020）——用于确认满亮角 (15,15) 是否白。
@@ -229,24 +263,29 @@ void glTexSubImage2D(GLenum target,
     // 上传。驱动侧 swizzle 补偿在这台设备上不可靠（查询/写入表现异常），
     // 这里直接在 CPU 上把每个像素的 B/R 字节交换成 RGBA，并把纹理 swizzle
     // 复位为默认值，彻底绕开驱动 swizzle。
-    bool cpu_bgra_rev = (data != NULL && format == GL_BGRA_EXT && type == 0x8367);
+    bool cpu_bgra_rev = false;
     void* converted_data = NULL;
-    if(cpu_bgra_rev) {
-        size_t bytes = (size_t)width * (size_t)height * 4;
-        converted_data = malloc(bytes);
-        if(converted_data) {
-            memcpy(converted_data, data, bytes);
-            unsigned char* p = (unsigned char*)converted_data;
-            for(size_t i = 0; i < bytes; i += 4) {
-                unsigned char t = p[i];
-                p[i] = p[i + 2];
-                p[i + 2] = t;
+    if(data != NULL && format == GL_BGRA_EXT && type == 0x8367) {
+        size_t bytes = 0;
+        if(bgra_rev_byte_count(width, height, &bytes)) {
+            converted_data = malloc(bytes);
+            if(converted_data) {
+                memcpy(converted_data, data, bytes);
+                unsigned char* p = (unsigned char*)converted_data;
+                for(size_t i = 0; i < bytes; i += 4) {
+                    unsigned char t = p[i];
+                    p[i] = p[i + 2];
+                    p[i + 2] = t;
+                }
+                format = GL_RGBA;
+                type = GL_UNSIGNED_BYTE;
+                cpu_bgra_rev = true;
+                swizzle_reset_texture(target);
+            } else {
+                LTW_ERROR_PRINTF("LTW: BGRA upload conversion malloc failed (w=%d h=%d)", width, height);
             }
-            format = GL_RGBA;
-            type = GL_UNSIGNED_BYTE;
-            swizzle_reset_texture(target);
         } else {
-            cpu_bgra_rev = false;
+            LTW_ERROR_PRINTF("LTW: BGRA upload invalid dimensions (w=%d h=%d)", width, height);
         }
     }
     if(!cpu_bgra_rev) {
@@ -303,8 +342,9 @@ void glCopyTexSubImage2D(GLenum target,
                          GLint y,
                          GLsizei width,
                          GLsizei height) {
+    if(!current_context) return;
     if(current_context->es31) {
-        GLint depthtype;
+        GLint depthtype = GL_NONE;
         es3_functions.glGetTexLevelParameteriv(target, level, GL_TEXTURE_DEPTH_TYPE, &depthtype);
         if(depthtype != GL_NONE) {
             texture_blit_framebuffer(target, level, xoffset, yoffset, x, y, width, height, true);

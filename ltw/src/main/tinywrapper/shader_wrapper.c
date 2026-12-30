@@ -7,13 +7,11 @@
 /**
  * 文件功能：着色器翻译管线。
  *
- * 拦截 glShaderSource：拼接源码 → 双哈希查 LRU 缓存 → vgpu_shaderconv
- * 文本转换 + Mesa glsl_optimizer 编译降级到 GLSL ES → gl_FragColor/
- * gl_FragData 改写为显式输出 → 链接期注入输出 location；
+ * 拦截 glShaderSource：拼接源码 → 双哈希查 LRU 缓存 → Mesa glsl_optimizer
+ * 编译降级到 GLSL ES → gl_FragColor/gl_FragData 改写为显式输出；
  * 并完整提供 LWJGL2 时代的 ARB shader API（glShaderSourceARB 等）。
  */
 #include "unordered_map/unordered_map.h"
-#include "vgpu_shaderconv/shaderconv.h"
 #include "glsl_optimizer/src/code/c_wrapper.h"
 #include <GLES3/gl3.h>
 #include <string.h>
@@ -610,13 +608,22 @@ void glLinkProgram(GLuint program) {
         goto fallthrough;
     }
     shader_info_t *shader = unordered_map_get(current_context->shader_map, (void*)program_info->frag_shader);
-    if(shader == NULL) {
-        LTW_ERROR_PRINTF("LTWShdrWp: failed to patch frag data location due to missing shader info");
+    if(shader == NULL || shader->source == NULL) {
+        LTW_ERROR_PRINTF("LTWShdrWp: failed to patch frag data location due to missing shader source");
         goto fallthrough;
     }
-    int nsrc_size = (int)(strlen(shader->source) + 1);
-    char* new_source = (char*)malloc(nsrc_size);
-    memcpy(new_source, shader->source, nsrc_size);
+    size_t source_len = strlen(shader->source);
+    if(source_len >= (size_t)INT32_MAX) {
+        LTW_ERROR_PRINTF("LTWShdrWp: fragment shader source too large to patch");
+        goto fallthrough;
+    }
+    int nsrc_size = (int)(source_len + 1);
+    char* new_source = (char*)malloc((size_t)nsrc_size);
+    if(new_source == NULL) {
+        LTW_ERROR_PRINTF("LTWShdrWp: failed to allocate patched fragment shader source");
+        goto fallthrough;
+    }
+    memcpy(new_source, shader->source, (size_t)nsrc_size);
     bool changesMade = false;
     for(GLuint i = 0; i < MAX_DRAWBUFFERS; i++) {
         const char* colorbind = program_info->colorbindings[i];
@@ -698,19 +705,45 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const*string, co
         es3_functions.glShaderSource(shader, count, string, length);
         return;
     }
+    if(count < 0 || (count > 0 && string == NULL)) {
+        LTW_ERROR_PRINTF("LTWShdrWp: invalid glShaderSource arguments for shader %u (count=%d)", shader, count);
+        return;
+    }
 
     size_t target_length = 0;
-#define SRC_LEN(x) length != NULL ? length[x] : strlen(string[x])
-    for(GLsizei i = 0; i < count; i++) target_length += SRC_LEN(i);
-    GLchar* target_string = malloc((target_length + 1) * sizeof(GLchar));
+    for(GLsizei i = 0; i < count; i++) {
+        if(string[i] == NULL) {
+            LTW_ERROR_PRINTF("LTWShdrWp: NULL source string for shader %u", shader);
+            return;
+        }
+        size_t len = (length == NULL || length[i] < 0)
+                         ? strlen(string[i])
+                         : (size_t)length[i];
+        if(len > SIZE_MAX - 1 - target_length) {
+            LTW_ERROR_PRINTF("LTWShdrWp: shader source length overflow for shader %u", shader);
+            return;
+        }
+        target_length += len;
+    }
+    GLchar* target_string = malloc(target_length + 1);
+    if(target_string == NULL) {
+        LTW_ERROR_PRINTF("LTWShdrWp: failed to allocate shader source buffer for shader %u", shader);
+        if(shader_info->source != NULL) {
+            free((void*)shader_info->source);
+            shader_info->source = NULL;
+        }
+        es3_functions.glShaderSource(shader, count, string, length);
+        return;
+    }
     size_t offset = 0;
     for(GLsizei i = 0; i < count; i++) {
-        memcpy(&target_string[offset], string[i], SRC_LEN(i));
-        offset += SRC_LEN(i);
+        size_t len = (length == NULL || length[i] < 0)
+                         ? strlen(string[i])
+                         : (size_t)length[i];
+        memcpy(&target_string[offset], string[i], len);
+        offset += len;
     }
     target_string[target_length] = 0;
-
-#undef SRC_LEN
 
     // GLSL 1.20 固定管线内建兼容：必须在进入优化器之前改写（见函数注释）。
     GLchar* compat_source = rewrite_compat_builtins(target_string, shader_info->shader_type);
@@ -725,13 +758,13 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const*string, co
     GLchar* cached_source = cache_lookup(source_hash, source_hash2, shader_info->shader_type);
 
     if (cached_source != NULL) {
-        if(shader_info->source != NULL) free((void*)shader_info->source);
         char* new_source = strdup(cached_source);
         if(!new_source) {
-            LTW_ERROR_PRINTF("LTWShdrWp: failed to duplicate cached shader source");
-            free(target_string);
-            return;
+            LTW_ERROR_PRINTF("LTWShdrWp: failed to duplicate cached shader source, using built source");
+            new_source = target_string;
+            target_string = NULL; // ownership transferred to new_source
         }
+        if(shader_info->source != NULL) free((void*)shader_info->source);
         shader_info->source = new_source;
         es3_functions.glShaderSource(shader, 1, &shader_info->source, 0);
         free(target_string);
