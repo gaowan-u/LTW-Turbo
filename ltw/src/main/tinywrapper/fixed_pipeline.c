@@ -3165,13 +3165,21 @@ bool fp_prepare_client_arrays(GLsizei count) {
                 if(cld_cnt < 200) {
                     cld_cnt++;
                     GLint gl_usecolor = -1, gl_usetex = -1, realtex = 0;
+                    GLint gl_lighttint = -1, gl_uselightmap = -1;
                     GLfloat gl_color[4] = {0, 0, 0, 0};
+                    GLfloat gl_lightcolor[4] = {0, 0, 0, 0};
                     if(fp_usecolor_loc >= 0)
                         es3_functions.glGetUniformiv(fp_program, fp_usecolor_loc, &gl_usecolor);
                     if(fp_usetex_loc >= 0)
                         es3_functions.glGetUniformiv(fp_program, fp_usetex_loc, &gl_usetex);
                     if(fp_color_loc >= 0)
                         es3_functions.glGetUniformfv(fp_program, fp_color_loc, gl_color);
+                    if(fp_lighttint_loc >= 0)
+                        es3_functions.glGetUniformiv(fp_program, fp_lighttint_loc, &gl_lighttint);
+                    if(fp_lightcolor_loc >= 0)
+                        es3_functions.glGetUniformfv(fp_program, fp_lightcolor_loc, gl_lightcolor);
+                    if(fp_uselightmap_loc >= 0)
+                        es3_functions.glGetUniformiv(fp_program, fp_uselightmap_loc, &gl_uselightmap);
                     es3_functions.glGetIntegerv(GL_TEXTURE_BINDING_2D, &realtex);
                     float pos0[3] = {0, 0, 0}, uv0[2] = {0, 0};
                     memcpy(pos0, vp, sizeof(pos0));
@@ -3180,6 +3188,9 @@ bool fp_prepare_client_arrays(GLsizei count) {
                                      "pos=[%.2f %.2f %.2f] uv=[%.3f %.3f] "
                                      "colact=%d usecolor=%d(gl %d) usetex=%d(gl %d) "
                                      "uColor=[%.2f %.2f %.2f %.2f](gl %.2f %.2f %.2f %.2f) "
+                                     "lighttint=%d(gl %d) lightcol=[%.2f %.2f %.2f %.2f](gl %.2f %.2f %.2f %.2f) "
+                                     "texenv1=(mode=0x%x comb=0x%x s0=0x%x s2=0x%x op2=0x%x) "
+                                     "uselm=%d(gl %d) "
                                      "tex0=%u real=%u en0=%d act=0x%x prog=%u ctxprog=%u "
                                      "abo(v/c/t/n)=%d/%d/%d/%d ntouch=%d uv1act=%d lmconst=%d "
                                      "vao=%u appvao=%u savedvao=%u",
@@ -3192,6 +3203,17 @@ bool fp_prepare_client_arrays(GLsizei count) {
                                      fp_last_color[0], fp_last_color[1],
                                      fp_last_color[2], fp_last_color[3],
                                      gl_color[0], gl_color[1], gl_color[2], gl_color[3],
+                                     fp_light_tint ? 1 : 0, (int)gl_lighttint,
+                                     fp_texenv_state[1].color[0], fp_texenv_state[1].color[1],
+                                     fp_texenv_state[1].color[2], fp_texenv_state[1].color[3],
+                                     gl_lightcolor[0], gl_lightcolor[1],
+                                     gl_lightcolor[2], gl_lightcolor[3],
+                                     (unsigned)fp_texenv_state[1].env_mode,
+                                     (unsigned)fp_texenv_state[1].combine_rgb,
+                                     (unsigned)fp_texenv_state[1].src0_rgb,
+                                     (unsigned)fp_texenv_state[1].src2_rgb,
+                                     (unsigned)fp_texenv_state[1].operand2_rgb,
+                                     fp_last_uselightmap, (int)gl_uselightmap,
                                      fp_bound_texture, (unsigned)realtex,
                                      fp_texture_enabled[0] ? 1 : 0,
                                      (unsigned)fp_active_texture,
