@@ -3176,9 +3176,10 @@ bool fp_prepare_client_arrays(GLsizei count) {
     //   ITEM       = POS(12) COL@12 TEX@16 NORMAL@24  → coloff(12) < u0off(16)
     //   云/其他    = POS(12) TEX@12 COL@20 NORMAL@24  → u0off(12) < coloff(20)
     // ITEM 特征：颜色元素在纹理元素之前（coloff < u0off）。
-    bool use_gui_lightmap = fp_is_orthographic_projection() && fp_gui_lm_valid;
+    bool ortho_proj = fp_is_orthographic_projection();
+    bool use_gui_lightmap = ortho_proj && fp_gui_lm_valid;
     if(!fp_client_uv1_active && (looks_item || looks_model) && fp_bound_texture1 != 0 &&
-       (use_gui_lightmap || fp_cur_lm_valid)) {
+       (use_gui_lightmap || (!ortho_proj && fp_cur_lm_valid))) {
         // GUI 图标（ITEM）和世界中的手持/掉落物都使用 ITEM 顶点格式；
         // GUI 箱子等 TEISR 模型用 24B OLDMODEL。用投影类型区分：
         // 正交投影的 GUI（包括没有单独发满亮坐标的 hotbar）使用独立满亮镜像；
@@ -3907,7 +3908,9 @@ void fp_frame_reset_lightmap(void) {
     }
     fp_multi_lm_valid = false;
     fp_cur_lm_valid = false;
-    fp_gui_lm_valid = false;
+    // 不要清 fp_gui_lm_valid：HUD/快捷栏物品在 Zalith+OptiFine 下不会发
+    // setLightmap(240,240)，依赖 GUI 满亮镜像保持粘性。清掉后正交 GUI 物品
+    // 会落入世界 fp_cur_lm_valid 分支，随昼夜/天气光照变暗（935386e 回归）。
     fp_last_lightmap_uv_valid = false;
     fp_last_lightmap_uv_snap[0] = 0.0f;
     fp_last_lightmap_uv_snap[1] = 0.0f;
