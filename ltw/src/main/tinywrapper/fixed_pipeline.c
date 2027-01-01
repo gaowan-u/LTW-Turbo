@@ -683,6 +683,7 @@ static void fp_batch_begin(void);
 static bool fp_batch_state_matches(GLenum mode);
 void fp_flush_immediate_batch(void);
 static void fp_flush_rect_batch(void);
+static void fp_attrib_reset(void);
 
 // ---- 内部工具 ----
 static void fp_mat_mul(GLfloat* out, const GLfloat* a, const GLfloat* b) {
@@ -1682,6 +1683,7 @@ void fp_init(void) {
     fp_saved_vao = 0;
     fp_bound_vao = 0;
     fp_restart_enabled = false;
+    fp_attrib_reset();
     fp_uniforms_initialized = false;
     for(int m = 0; m < FP_MATRIX_COUNT; m++) {
         fp_matrix_top[m] = 0;
@@ -2289,6 +2291,168 @@ void fp_set_blend_func_separate(GLenum sfactorRGB, GLenum dfactorRGB,
     fp_blend_dfactor_rgb = dfactorRGB;
     fp_blend_sfactor_alpha = sfactorAlpha;
     fp_blend_dfactor_alpha = dfactorAlpha;
+}
+
+// ---- glPushAttrib/glPopAttrib 状态栈 ----
+// 覆盖桌面固定管线最常用的 ENABLE/LIGHTING/FOG/CURRENT/TRANSFORM 组：
+// GlStateManager.pushAttrib() 固定使用 GL_ENABLE_BIT | GL_LIGHTING_BIT，
+// 旧版 Forge mod 也可能用 GL_ALL_ATTRIB_BITS。未实现的状态组保持现状
+// （与之前的空实现相同），已实现的组按桌面语义保存/恢复。
+#define FP_ATTRIB_STACK_DEPTH 16
+#define FP_ATTRIB_DRIVER_CAP_COUNT 9
+static const GLenum fp_attrib_driver_caps[FP_ATTRIB_DRIVER_CAP_COUNT] = {
+    GL_DEPTH_TEST, GL_CULL_FACE, GL_SCISSOR_TEST, GL_STENCIL_TEST,
+    GL_POLYGON_OFFSET_FILL, GL_DITHER, GL_SAMPLE_ALPHA_TO_COVERAGE,
+    GL_SAMPLE_COVERAGE, GL_COLOR_LOGIC_OP
+};
+typedef struct {
+    GLbitfield mask;
+    bool texture_enabled[FP_TEXENV_UNITS];
+    bool alpha_test;
+    bool lighting_enabled;
+    bool light_enabled[2];
+    bool color_material_enabled;
+    bool normalize_enabled;
+    bool rescale_normal_enabled;
+    bool blend_enabled;
+    GLboolean driver_enabled[FP_ATTRIB_DRIVER_CAP_COUNT];
+    bool color_material_configured;
+    GLfloat light_position[2][3];
+    bool light_position_valid[2];
+    GLfloat light_diffuse[2][3];
+    bool light_diffuse_valid[2];
+    GLfloat light_ambient[2][3];
+    bool light_ambient_valid[2];
+    GLfloat light_specular[2][3];
+    bool light_specular_valid[2];
+    GLfloat light_model_ambient[3];
+    bool light_model_ambient_valid;
+    GLenum shade_model;
+    GLfloat fog_color[4];
+    GLfloat fog_density;
+    GLfloat fog_start;
+    GLfloat fog_end;
+    GLfloat fog_scale;
+    GLint fog_mode;
+    GLfloat current_color[4];
+    GLfloat current_texcoord[4];
+    fp_matrix_mode_t current_matrix;
+} fp_attrib_snapshot_t;
+static fp_attrib_snapshot_t fp_attrib_stack[FP_ATTRIB_STACK_DEPTH];
+static int fp_attrib_depth = 0;
+static GLenum fp_shade_model_state = 0x1D01; // GL_SMOOTH
+
+static void fp_attrib_reset(void) {
+    fp_attrib_depth = 0;
+    fp_shade_model_state = 0x1D01; // GL_SMOOTH
+}
+
+void fp_shade_model(GLenum mode) {
+    if(mode == GL_FLAT || mode == GL_SMOOTH) fp_shade_model_state = mode;
+}
+
+void fp_push_attrib(GLbitfield mask) {
+    if(!current_context) return;
+    if(fp_attrib_depth >= FP_ATTRIB_STACK_DEPTH) {
+        LTW_ERROR_PRINTF("fp: glPushAttrib stack overflow");
+        return;
+    }
+    fp_attrib_snapshot_t* s = &fp_attrib_stack[fp_attrib_depth];
+    memset(s, 0, sizeof(*s));
+    s->mask = mask;
+    if(mask & GL_ENABLE_BIT) {
+        memcpy(s->texture_enabled, fp_texture_enabled, sizeof(s->texture_enabled));
+        s->alpha_test = fp_alpha_test;
+        s->lighting_enabled = fp_lighting_enabled;
+        memcpy(s->light_enabled, fp_light_enabled, sizeof(s->light_enabled));
+        s->color_material_enabled = fp_color_material_enabled;
+        s->normalize_enabled = fp_normalize_enabled;
+        s->rescale_normal_enabled = fp_rescale_normal_enabled;
+        s->blend_enabled = fp_blend_enabled;
+        for(int i = 0; i < FP_ATTRIB_DRIVER_CAP_COUNT; i++) {
+            s->driver_enabled[i] = es3_functions.glIsEnabled(fp_attrib_driver_caps[i]);
+        }
+    }
+    if(mask & GL_LIGHTING_BIT) {
+        s->color_material_configured = fp_color_material_configured;
+        memcpy(s->light_position, fp_light_position, sizeof(s->light_position));
+        memcpy(s->light_position_valid, fp_light_position_valid, sizeof(s->light_position_valid));
+        memcpy(s->light_diffuse, fp_light_diffuse, sizeof(s->light_diffuse));
+        memcpy(s->light_diffuse_valid, fp_light_diffuse_valid, sizeof(s->light_diffuse_valid));
+        memcpy(s->light_ambient, fp_light_ambient, sizeof(s->light_ambient));
+        memcpy(s->light_ambient_valid, fp_light_ambient_valid, sizeof(s->light_ambient_valid));
+        memcpy(s->light_specular, fp_light_specular, sizeof(s->light_specular));
+        memcpy(s->light_specular_valid, fp_light_specular_valid, sizeof(s->light_specular_valid));
+        memcpy(s->light_model_ambient, fp_light_model_ambient, sizeof(s->light_model_ambient));
+        s->light_model_ambient_valid = fp_light_model_ambient_valid;
+        s->shade_model = fp_shade_model_state;
+    }
+    if(mask & GL_FOG_BIT) {
+        memcpy(s->fog_color, fp_fog_color, sizeof(s->fog_color));
+        s->fog_density = fp_fog_density;
+        s->fog_start = fp_fog_start;
+        s->fog_end = fp_fog_end;
+        s->fog_scale = fp_fog_scale;
+        s->fog_mode = fp_fog_mode;
+    }
+    if(mask & GL_CURRENT_BIT) {
+        memcpy(s->current_color, fp_current_color, sizeof(s->current_color));
+        memcpy(s->current_texcoord, fp_current_texcoord, sizeof(s->current_texcoord));
+    }
+    if(mask & GL_TRANSFORM_BIT) {
+        s->current_matrix = fp_current_matrix;
+    }
+    fp_attrib_depth++;
+}
+
+void fp_pop_attrib(void) {
+    if(!current_context || fp_attrib_depth <= 0) return;
+    fp_attrib_snapshot_t* s = &fp_attrib_stack[--fp_attrib_depth];
+    if(s->mask & GL_ENABLE_BIT) {
+        memcpy(fp_texture_enabled, s->texture_enabled, sizeof(fp_texture_enabled));
+        fp_alpha_test = s->alpha_test;
+        fp_lighting_enabled = s->lighting_enabled;
+        memcpy(fp_light_enabled, s->light_enabled, sizeof(fp_light_enabled));
+        fp_color_material_enabled = s->color_material_enabled;
+        fp_normalize_enabled = s->normalize_enabled;
+        fp_rescale_normal_enabled = s->rescale_normal_enabled;
+        fp_blend_enabled = s->blend_enabled;
+        if(fp_blend_enabled) es3_functions.glEnable(GL_BLEND);
+        else es3_functions.glDisable(GL_BLEND);
+        for(int i = 0; i < FP_ATTRIB_DRIVER_CAP_COUNT; i++) {
+            if(s->driver_enabled[i]) es3_functions.glEnable(fp_attrib_driver_caps[i]);
+            else es3_functions.glDisable(fp_attrib_driver_caps[i]);
+        }
+    }
+    if(s->mask & GL_LIGHTING_BIT) {
+        fp_color_material_configured = s->color_material_configured;
+        memcpy(fp_light_position, s->light_position, sizeof(fp_light_position));
+        memcpy(fp_light_position_valid, s->light_position_valid, sizeof(fp_light_position_valid));
+        memcpy(fp_light_diffuse, s->light_diffuse, sizeof(fp_light_diffuse));
+        memcpy(fp_light_diffuse_valid, s->light_diffuse_valid, sizeof(fp_light_diffuse_valid));
+        memcpy(fp_light_ambient, s->light_ambient, sizeof(fp_light_ambient));
+        memcpy(fp_light_ambient_valid, s->light_ambient_valid, sizeof(fp_light_ambient_valid));
+        memcpy(fp_light_specular, s->light_specular, sizeof(fp_light_specular));
+        memcpy(fp_light_specular_valid, s->light_specular_valid, sizeof(fp_light_specular_valid));
+        memcpy(fp_light_model_ambient, s->light_model_ambient, sizeof(fp_light_model_ambient));
+        fp_light_model_ambient_valid = s->light_model_ambient_valid;
+        fp_shade_model_state = s->shade_model;
+    }
+    if(s->mask & GL_FOG_BIT) {
+        memcpy(fp_fog_color, s->fog_color, sizeof(fp_fog_color));
+        fp_fog_density = s->fog_density;
+        fp_fog_start = s->fog_start;
+        fp_fog_end = s->fog_end;
+        fp_fog_scale = s->fog_scale;
+        fp_fog_mode = s->fog_mode;
+    }
+    if(s->mask & GL_CURRENT_BIT) {
+        memcpy(fp_current_color, s->current_color, sizeof(fp_current_color));
+        memcpy(fp_current_texcoord, s->current_texcoord, sizeof(fp_current_texcoord));
+    }
+    if(s->mask & GL_TRANSFORM_BIT) {
+        fp_current_matrix = s->current_matrix;
+    }
 }
 
 // ---- 绘制挂钩 ----

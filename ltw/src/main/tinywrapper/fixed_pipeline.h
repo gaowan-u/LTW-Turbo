@@ -73,6 +73,11 @@ bool fp_immediate_batch_pending(void);
 void fp_set_bound_vao(GLuint vao);
 // glEnable/glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX) 包装器通知
 void fp_set_restart_enabled(bool enabled);
+// glPushAttrib/glPopAttrib 状态栈（ENABLE/LIGHTING/FOG/CURRENT/TRANSFORM 组）
+void fp_push_attrib(GLbitfield mask);
+void fp_pop_attrib(void);
+// glShadeModel 状态跟踪
+void fp_shade_model(GLenum mode);
 void fp_vertex3fv(const GLfloat* v);
 void fp_vertex3f(GLfloat x, GLfloat y, GLfloat z);
 void fp_vertex3d(GLdouble x, GLdouble y, GLdouble z);

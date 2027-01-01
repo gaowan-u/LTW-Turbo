@@ -406,7 +406,7 @@ void glListBase(GLuint base) {
 // ---- 其他固定管线函数（no-op 兜底，避免 functionMissingAbort）----
 void glShadeModel(GLenum mode) {
     if(!current_context) return;
-    (void)mode;
+    fp_shade_model(mode);
 }
 
 // MathCode: 纹理环境（桌面 GL_TEXTURE_ENV；GLES 无对应物，2026-08 新增）
@@ -440,10 +440,13 @@ void glTexEnv(GLenum target, GLenum pname, const GLfloat* params) {
 }
 void glPushAttrib(GLbitfield mask) {
     if(!current_context) return;
-    (void)mask;
+    fp_flush_immediate_batch();
+    fp_push_attrib(mask);
 }
 void glPopAttrib(void) {
     if(!current_context) return;
+    fp_flush_immediate_batch();
+    fp_pop_attrib();
 }
 
 // alpha test（MC 1.12 文字渲染依赖；GLES 无此功能，由默认 shader discard 模拟）
