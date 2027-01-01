@@ -976,6 +976,222 @@ static bool insert_fragout_pos(char** source, int* size, const char* name, GLuin
     return true;
 }
 
+// 跳过空白/注释（限定在 [p,end) 范围内）。
+static const char* ltws_skip_ws_comments_range(const char* p, const char* end) {
+    while(p < end) {
+        while(p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        if(p + 1 < end && p[0] == '/' && p[1] == '/') {
+            p += 2;
+            while(p < end && *p != '\n') p++;
+            continue;
+        }
+        if(p + 1 < end && p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while(p + 1 < end && !(p[0] == '*' && p[1] == '/')) p++;
+            p = (p + 1 < end) ? p + 2 : end;
+            continue;
+        }
+        break;
+    }
+    return p;
+}
+
+static const char* ltws_token_end_range(const char* p, const char* end) {
+    if(p >= end) return p;
+    if(is_ident_char(*p)) {
+        const char* q = p;
+        while(q < end && is_ident_char(*q)) q++;
+        return q;
+    }
+    return p + 1;
+}
+
+static bool ltws_tok_eq_range(const char* start, const char* end, const char* lit) {
+    size_t n = strlen(lit);
+    return (size_t)(end - start) == n && memcmp(start, lit, n) == 0;
+}
+
+// 给显式 out 变量注入/替换 layout(location = N)。glBindFragDataLocation
+// 的桌面语义在 GLES 只能靠 ESSL 3.0 的 layout 限定符实现；找不到目标
+// 声明时返回 false，由调用方回退原始 shader（不会破坏现有渲染）。
+static bool insert_fragout_layout(char** source, int* size, const char* name, GLuint pos) {
+    if(!source || !*source || !size || !name || !*name) return false;
+    char* src = *source;
+    const char* end = src + strlen(src);
+    const char* p = src;
+    const char* stmt_start = src;
+    int brace_depth = 0;
+    int paren_depth = 0;
+    bool at_line_start = true;
+
+    while(p < end) {
+        if(p[0] == '/' && p + 1 < end && p[1] == '/') {
+            p += 2;
+            while(p < end && *p != '\n') p++;
+            continue;
+        }
+        if(p[0] == '/' && p + 1 < end && p[1] == '*') {
+            p += 2;
+            while(p + 1 < end && !(p[0] == '*' && p[1] == '/')) p++;
+            p = (p + 1 < end) ? p + 2 : end;
+            continue;
+        }
+        if(at_line_start) {
+            if(*p == ' ' || *p == '\t' || *p == '\r') { p++; continue; }
+            if(*p == '#') {
+                while(p < end && *p != '\n') p++;
+                if(p < end) p++;
+                stmt_start = p;
+                continue;
+            }
+            at_line_start = false;
+        }
+        if(*p == '\n') { p++; at_line_start = true; continue; }
+        if(*p == '{') {
+            if(paren_depth == 0) brace_depth++;
+            p++;
+            continue;
+        }
+        if(*p == '}') {
+            if(paren_depth == 0 && brace_depth > 0) {
+                brace_depth--;
+                if(brace_depth == 0) stmt_start = p + 1;
+            }
+            p++;
+            continue;
+        }
+        if(*p == ';') {
+            p++;
+            if(brace_depth == 0) { stmt_start = p; paren_depth = 0; }
+            continue;
+        }
+        if(*p == '(') { paren_depth++; p++; continue; }
+        if(*p == ')') { if(paren_depth > 0) paren_depth--; p++; continue; }
+
+        if(brace_depth == 0 && paren_depth == 0 &&
+           (*p == '_' || (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z'))) {
+            const char* tok_start = p;
+            const char* tok_end = ltws_token_end_range(p, end);
+            p = tok_end;
+            if(!ltws_tok_eq_range(tok_start, tok_end, "out")) continue;
+
+            // 找到当前声明语句的 ';'，并确认声明的变量名包含 name。
+            const char* q = p;
+            const char* stmt_end = NULL;
+            int qparen = 0;
+            bool has_name = false;
+            while(q < end) {
+                if(q[0] == '/' && q + 1 < end && q[1] == '/') {
+                    q += 2;
+                    while(q < end && *q != '\n') q++;
+                    continue;
+                }
+                if(q[0] == '/' && q + 1 < end && q[1] == '*') {
+                    q += 2;
+                    while(q + 1 < end && !(q[0] == '*' && q[1] == '/')) q++;
+                    q = (q + 1 < end) ? q + 2 : end;
+                    continue;
+                }
+                if(*q == '(') { qparen++; q++; continue; }
+                if(*q == ')') { if(qparen > 0) qparen--; q++; continue; }
+                if(qparen == 0 && (*q == ';' || *q == '{' || *q == '}')) {
+                    stmt_end = q;
+                    break;
+                }
+                if(qparen == 0 && is_ident_char(*q) && !(*q >= '0' && *q <= '9')) {
+                    const char* id_start = q;
+                    const char* id_end = ltws_token_end_range(q, end);
+                    if(ltws_tok_eq_range(id_start, id_end, name)) has_name = true;
+                    q = id_end;
+                    continue;
+                }
+                q++;
+            }
+            if(!stmt_end || *stmt_end != ';' || !has_name) continue;
+
+            // 检查声明前是否已有 layout(...) 限定符。
+            const char* layout_tok = NULL;
+            const char* scan = stmt_start;
+            while(scan < tok_start) {
+                scan = ltws_skip_ws_comments_range(scan, tok_start);
+                if(scan >= tok_start) break;
+                const char* te = ltws_token_end_range(scan, tok_start);
+                if(ltws_tok_eq_range(scan, te, "layout")) { layout_tok = scan; break; }
+                scan = te;
+            }
+            if(layout_tok) {
+                const char* lp = ltws_skip_ws_comments_range(layout_tok + 6, tok_start);
+                if(lp >= tok_start || *lp != '(') return false;
+                const char* lp_end = lp + 1;
+                int depth = 1;
+                while(lp_end < tok_start && depth > 0) {
+                    if(lp_end[0] == '/' && lp_end + 1 < tok_start && lp_end[1] == '/') {
+                        lp_end += 2;
+                        while(lp_end < tok_start && *lp_end != '\n') lp_end++;
+                        continue;
+                    }
+                    if(lp_end[0] == '/' && lp_end + 1 < tok_start && lp_end[1] == '*') {
+                        lp_end += 2;
+                        while(lp_end + 1 < tok_start && !(lp_end[0] == '*' && lp_end[1] == '/')) lp_end++;
+                        lp_end = (lp_end + 1 < tok_start) ? lp_end + 2 : tok_start;
+                        continue;
+                    }
+                    if(*lp_end == '(') depth++;
+                    else if(*lp_end == ')') depth--;
+                    lp_end++;
+                }
+                if(depth != 0) return false;
+                const char* inner_end = lp_end - 1;
+                const char* loc_tok = NULL;
+                const char* s2 = lp + 1;
+                while(s2 < inner_end) {
+                    s2 = ltws_skip_ws_comments_range(s2, inner_end);
+                    if(s2 >= inner_end) break;
+                    const char* te = ltws_token_end_range(s2, inner_end);
+                    if(ltws_tok_eq_range(s2, te, "location")) { loc_tok = s2; break; }
+                    s2 = te;
+                }
+                if(loc_tok) {
+                    const char* s3 = ltws_skip_ws_comments_range(loc_tok + 8, inner_end);
+                    if(s3 >= inner_end || *s3 != '=') return false;
+                    s3 = ltws_skip_ws_comments_range(s3 + 1, inner_end);
+                    const char* num_start = s3;
+                    while(s3 < inner_end && *s3 >= '0' && *s3 <= '9') s3++;
+                    if(s3 <= num_start) return false;
+                    char numbuf[32];
+                    int nlen = snprintf(numbuf, sizeof(numbuf), "%u", pos);
+                    if(nlen <= 0 || (size_t)nlen >= sizeof(numbuf)) return false;
+                    int start_i = (int)(num_start - src);
+                    int end_i = (int)(s3 - src) - 1;
+                    char* result = InplaceReplaceByIndex(src, size, start_i, end_i, numbuf);
+                    if(!result) return false;
+                    *source = result;
+                    return true;
+                }
+                char qual[64];
+                int qlen = snprintf(qual, sizeof(qual), "location = %u, ", pos);
+                if(qlen <= 0 || (size_t)qlen >= sizeof(qual)) return false;
+                char* result = InplaceInsertByIndex(src, size, (int)(lp + 1 - src), qual);
+                if(!result) return false;
+                *source = result;
+                return true;
+            }
+
+            char qual[64];
+            int qlen = snprintf(qual, sizeof(qual), "layout(location = %u) ", pos);
+            if(qlen <= 0 || (size_t)qlen >= sizeof(qual)) return false;
+            const char* ins = ltws_skip_ws_comments_range(stmt_start, tok_start);
+            if(ins > tok_start) ins = stmt_start;
+            char* result = InplaceInsertByIndex(src, size, (int)(ins - src), qual);
+            if(!result) return false;
+            *source = result;
+            return true;
+        }
+        p++;
+    }
+    return false;
+}
+
 static void ltws_bind_compat_attribs(GLuint program) {
     es3_functions.glBindAttribLocation(program, 0, "ltw_Vertex");
     es3_functions.glBindAttribLocation(program, 1, "ltw_Color");
@@ -1042,7 +1258,8 @@ void glLinkProgram(GLuint program) {
     for(GLuint i = 0; i < MAX_DRAWBUFFERS; i++) {
         const char* colorbind = program_info->colorbindings[i];
         if(colorbind == NULL) continue;
-        if(insert_fragout_pos(&new_source, &nsrc_size, colorbind, i)) {
+        if(insert_fragout_pos(&new_source, &nsrc_size, colorbind, i) ||
+           insert_fragout_layout(&new_source, &nsrc_size, colorbind, i)) {
             changesMade = true;
         }
     }
