@@ -127,7 +127,7 @@ typedef struct {
     GLuint list;
 } dl_call_list_payload_t;
 
-// MathCode: 实验性“整表合并”缓存。把同一个显示列表里格式一致、无状态
+// MathCode: 整表合并缓存。把同一个显示列表里格式一致、无状态
 // 插入的 CLIENT_DRAW op 合并进一个大 VBO/EBO，回放时一次 glDrawElements。
 typedef struct {
     GLuint vao;
@@ -173,7 +173,7 @@ typedef struct {
     uint32_t op_count;
     uint32_t op_cap;
     dl_op_entry_t* ops;
-    dl_merge_cache_t merge;   // 整表合并缓存（实验性，LTW_DL_MERGE）
+    dl_merge_cache_t merge;   // 整表合并缓存（LTW_DL_MERGE）
     size_t bytes;          // 该列表数据总字节
 } fp_dl_list_t;
 
@@ -206,7 +206,7 @@ static bool dl_last_gui_shading = false; // 上一次缓存绘制设置的 uGuiL
 static bool dl_last_uv1_active = false;  // 上一次缓存绘制设置的 fp_client_uv1_active
 static GLuint dl_current_vao = 0;        // MathCode: 批量回放期间当前绑定的 VAO，
                                          // 连续缓存 op 之间不再切回 fp_vao
-static bool dl_merge_enabled = true;     // MathCode: 实验性整表合并开关（LTW_DL_MERGE）
+static bool dl_merge_enabled = true;     // MathCode: 整表合并开关（LTW_DL_MERGE）
 static GLint dl_saved_vao = 0;
 static GLint dl_saved_program = 0;
 static GLint dl_saved_abo = 0;
@@ -1654,7 +1654,7 @@ void fp_set_restart_enabled(bool enabled) {
 void fp_init(void) {
     // 上下文重建时（FCL 偶尔会重建 EGL context），GL 对象是 context 私有的，
     // 必须重置句柄并让 fp_ensure_program 在新 context 里重建。
-    // MathCode: 实验开关优先级 = LTW_DL_MERGE 环境变量 > 共享配置 dlMerge > 默认开。
+    // MathCode: 开关优先级 = LTW_DL_MERGE 环境变量 > 共享配置 dlMerge > 默认开。
     if(getenv("LTW_DL_MERGE")) {
         dl_merge_enabled = env_istrue("LTW_DL_MERGE");
     } else {
@@ -4948,7 +4948,7 @@ static void fp_dl_play_client_cached(dl_op_entry_t* op, const dl_client_draw_pay
     // 生物密集场景每个缓存 op 省一次 VAO 绑定。
 }
 
-// ---- 实验性整表合并（LTW_DL_MERGE）----
+// ---- 整表合并（LTW_DL_MERGE）----
 // 只在“整个列表全部是可缓存的 CLIENT_DRAW op、且顶点格式完全一致、中间
 // 没有任何纹理/开关/嵌套/即时模式 op”时启用。满足条件就把所有顶点拼进
 // 一个大 VBO、索引拼进一个大 EBO，回放一次 glDrawElements；不满足就完全
@@ -5633,7 +5633,7 @@ static void dl_execute_list(GLuint list) {
 
     dl_exec_chain[dl_exec_depth++] = list;
     l->exec_count++;
-    // MathCode: 实验性整表合并。整表可合并时一次 glDrawElements 画完，
+    // MathCode: 整表合并。整表可合并时一次 glDrawElements 画完，
     // 跳过逐 op 回放；不可合并/未开启时走原有路径。
     if(dl_replay_active && fp_dl_try_play_merged(l)) {
         // 合并绘制已覆盖整个列表

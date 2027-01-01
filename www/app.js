@@ -94,7 +94,7 @@ async function ensureAllFilesAccess(silent){
     sharedConfigPrompted=true;
     if(A){
       showDialog('需要“所有文件访问”权限',
-        'LTW 需要写入共享目录 /sdcard/LTW-Turbo/config.json，渲染库启动时才能读到实验性开关。请授权后返回。',
+        'LTW 需要写入共享目录 /sdcard/LTW-Turbo/config.json，渲染库启动时才能读到渲染开关。请授权后返回。',
         '去授权',()=>A.openSettings());
     }else{
       showDialog('需要“所有文件访问”权限',
@@ -137,6 +137,54 @@ async function loadVersion(){
     }
   }catch(e){}
 }
+let BUILD_INFO=null;
+async function loadBuildInfo(){
+  try{
+    const P=window.Capacitor?.Plugins?.BuildInfo;
+    if(P){
+      const info=await P.getInfo();
+      if(info) BUILD_INFO=info;
+    }
+  }catch(e){}
+  if(BUILD_INFO&&BUILD_INFO.versionName) APP_VERSION=BUILD_INFO.versionName;
+}
+function versionText(){
+  if(BUILD_INFO&&BUILD_INFO.versionName){
+    return BUILD_INFO.versionName+(BUILD_INFO.versionCode?' ('+BUILD_INFO.versionCode+')':'');
+  }
+  return APP_VERSION;
+}
+function buildTypeText(){
+  if(!BUILD_INFO) return '未知';
+  const type=String(BUILD_INFO.buildType||'').toLowerCase();
+  const dbg=!!BUILD_INFO.debuggable||type==='debug';
+  if(dbg) return 'Debug（测试构建）';
+  if(type==='release') return 'Release（正式构建）';
+  return BUILD_INFO.buildType||'未知';
+}
+function channelText(){
+  const v=(BUILD_INFO&&BUILD_INFO.versionName)||APP_VERSION||'';
+  return /(alpha|beta|preview|rc)/i.test(v)?'预览版':'正式版';
+}
+function formatBuildTime(s){
+  if(!s) return '本地构建';
+  const d=new Date(s);
+  if(isNaN(d.getTime())) return String(s);
+  const pad=n=>String(n).padStart(2,'0');
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function buildInfoRows(){
+  const info=BUILD_INFO||{};
+  const commit=info.commit&&info.commit!=='local'?String(info.commit).slice(0,7):'本地构建';
+  const ci=info.ciRun?'#'+info.ciRun:'本地构建';
+  return [
+    {label:'构建类型',value:buildTypeText()},
+    {label:'版本渠道',value:channelText()},
+    {label:'提交',value:commit},
+    {label:'构建时间',value:formatBuildTime(info.buildTime)},
+    {label:'CI 构建',value:ci}
+  ];
+}
 const LOGO='<svg viewBox="0 0 100 100"><path d="M45 27 L67 45 L86 79 L14 79 Z" fill="var(--accent)" stroke="var(--accent)" stroke-width="10" stroke-linejoin="round"/><path d="M55 12 L68 23 L52 27 Z" fill="var(--accent)" stroke="var(--accent)" stroke-width="8" stroke-linejoin="round"/></svg>';
 const ARROW='<svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>';
 const CHECK='<svg class="mark" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></svg>';
@@ -149,7 +197,7 @@ const SETTINGS=[
   {type:'accent',key:'accent',label:'强调色'}]},
  {title:'渲染',items:[
   {type:'select',key:'backend',label:'渲染后端',options:['GLES','Vulkan'],def:0,disable:[1]},
-  {type:'switch',key:'dlMerge',label:'显示列表整表合并（实验）',def:true,status:'lab'},
+  {type:'switch',key:'dlMerge',label:'显示列表整表合并',def:true},
   {type:'action',key:'sharedConfig',label:'立即写入共享配置',status:'lab'}]},
  {title:'缓存',items:[
   {type:'slider',key:'cache',label:'着色器缓存大小',min:64,max:1024,step:64,def:512,unit:' MiB',status:'off'},
@@ -459,29 +507,49 @@ function renderSettings(){
   };
 }
 
+let homeBuilt=false;
+const viewScroll={home:0,settings:0,info:0};
+function updateHome(){
+  if(!homeBuilt) return;
+  const planIdx=Math.min(Math.max(Store.get('plan',0),0),PLANS.length-1);
+  $('#home-version').textContent=`${APP_VERSION} · 渲染器设置中心`;
+  $('#act-plan').textContent=`方案：${PLANS[planIdx]}`;
+  $('#home-npu').textContent=npuSummary();
+  $('#home-theme').textContent=['跟随系统','浅色','深色'][Store.get('theme',0)]||'跟随系统';
+  $('#home-accent').textContent=Store.get('accent',ACCENTS[0]);
+}
 function renderHome(){
-  $('#view-home').innerHTML=`
-   <div class="card hero">${LOGO}<h2>LTW-Turbo</h2><p>${APP_VERSION} · 渲染器设置中心</p></div>
-   <div class="actions"><button id="act-plan">方案：${PLANS[Math.min(Store.get('plan',0),PLANS.length-1)]}</button><button id="act-search">搜索</button><button id="act-lab">实验室</button></div>
-   <section class="card"><div class="card-title">状态概览</div>
-    <div class="row"><span class="label">外壳</span><span class="value">Capacitor</span></div>
-    <div class="row"><span class="label">NPU</span><span class="value">${esc(npuSummary())}</span></div>
-    <div class="row"><span class="label">主题</span><span class="value">${['跟随系统','浅色','深色'][Store.get('theme',0)]}</span></div>
-    <div class="row"><span class="label">强调色</span><span class="value">${Store.get('accent',ACCENTS[0])}</span></div>
-   </section>`;
-  $('#act-plan').onclick=()=>{ Store.set('plan',(Math.min(Store.get('plan',0),PLANS.length-1)+1)%PLANS.length); renderHome(); };
-  $('#act-search').onclick=()=>{ switchView('settings'); setTimeout(()=>$('#search').focus(),50); };
-  $('#act-lab').onclick=()=>{ switchView('settings'); setTimeout(()=>$('#lab-card')?.scrollIntoView({behavior:'smooth'}),50); };
+  if(!homeBuilt){
+    $('#view-home').innerHTML=`
+     <div class="card hero">${LOGO}<h2>LTW-Turbo</h2><p id="home-version"></p></div>
+     <div class="actions"><button id="act-plan"></button><button id="act-search">搜索</button><button id="act-lab">实验室</button></div>
+     <section class="card"><div class="card-title">状态概览</div>
+      <div class="row"><span class="label">外壳</span><span class="value">Capacitor</span></div>
+      <div class="row"><span class="label">NPU</span><span class="value" id="home-npu"></span></div>
+      <div class="row"><span class="label">主题</span><span class="value" id="home-theme"></span></div>
+      <div class="row"><span class="label">强调色</span><span class="value" id="home-accent"></span></div>
+     </section>`;
+    $('#act-plan').onclick=()=>{ Store.set('plan',(Math.min(Store.get('plan',0),PLANS.length-1)+1)%PLANS.length); updateHome(); };
+    $('#act-search').onclick=()=>{ switchView('settings'); setTimeout(()=>$('#search').focus(),50); };
+    $('#act-lab').onclick=()=>{ switchView('settings'); setTimeout(()=>$('#lab-card')?.scrollIntoView({behavior:'smooth'}),50); };
+    homeBuilt=true;
+  }
+  updateHome();
 }
 
 function renderInfo(){
-  const host=$('#view-info'); host.innerHTML='';
-  const groups=INFO.slice();
+  const host=$('#view-info');
+  const mainEl=document.querySelector('main');
+  const keepScroll=current==='info'?mainEl.scrollTop:null;
+  host.innerHTML='';
+  const groups=INFO.map(g=>({title:g.title,rows:g.rows.slice()}));
+  const appGroup=groups.find(g=>g.title==='应用');
+  if(appGroup) appGroup.rows.splice(1,0,...buildInfoRows());
   groups.splice(1,0,{title:'设备与 NPU',rows:npuDetailRows()});
   groups.forEach(g=>{
     const card=el(`<section class="card"><div class="card-title">${esc(g.title)}</div></section>`);
     g.rows.forEach(r=>{
-      const val=r.key==='version'?APP_VERSION:r.value;
+      const val=r.key==='version'?versionText():r.value;
       const row=el(`<div class="row info"><div class="label">${esc(r.label)}</div>${r.href?`<a class="value link" href="${r.href}" target="_blank" rel="noopener">${esc(val)}</a>`:`<div class="value">${esc(val)}</div>`}</div>`);
       if(r.href) row.querySelector('a').onclick=e=>{
         const B=window.Capacitor?.Plugins?.Browser;
@@ -493,15 +561,20 @@ function renderInfo(){
   });
   host.appendChild(el('<section class="card"><div class="row danger"><span class="label">撤销授权或重置设置</span></div></section>'))
     .onclick=()=>showDialog('撤销授权或重置设置','这会清除全部设置并恢复默认状态，确定要继续吗？','重置',async()=>{ await Store.clear(); location.reload(); });
+  if(keepScroll!==null) mainEl.scrollTop=keepScroll;
 }
 
 function switchView(name,push=true){
+  if(push&&current===name) return;
+  const mainEl=document.querySelector('main');
+  if(current&&current!==name) viewScroll[current]=mainEl.scrollTop;
   if(push&&current!==name){ stack.push(current); try{history.pushState({v:name},'')}catch(e){} }
   current=name;
   document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id==='view-'+name));
   document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active',t.dataset.view===name));
   $('#page-title').textContent={home:'首页',settings:'设置',info:'信息'}[name];
   if(name==='home') renderHome();
+  mainEl.scrollTop=viewScroll[name]||0;
 }
 function back(){
   if(!$('#modal').hidden){ $('#modal').hidden=true; return; }
@@ -606,7 +679,7 @@ $('#scan-close').onclick=()=>{ stopScan(); $('#scan-modal').hidden=true; $('#imp
 $('#scan-modal').onclick=e=>{ if(e.target===$('#scan-modal')){ stopScan(); $('#scan-modal').hidden=true; $('#import-modal').hidden=false; } };
 
 (async()=>{
-  await Promise.all([initStore(),loadVersion()]);
+  await Promise.all([initStore(),loadVersion(),loadBuildInfo()]);
   applyAccent(Store.get('accent',ACCENTS[0]));
   applyTheme(Store.get('theme',0));
   renderSettings(); renderInfo(); switchView('home',false);

@@ -9,6 +9,7 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(AllFilesAccessPlugin.class);
         registerPlugin(NpuInfoPlugin.class);
+        registerPlugin(BuildInfoPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

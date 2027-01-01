@@ -1,9 +1,20 @@
 apply plugin: 'com.android.application'
 
+def buildCommit = System.getenv('LTW_BUILD_COMMIT') ?: 'local'
+def buildTime = System.getenv('LTW_BUILD_TIME') ?: ''
+def ciRun = System.getenv('LTW_CI_RUN') ?: ''
+def buildConfigString = { v ->
+    '"' + v.toString().replace('\\', '\\\\').replace('"', '\\"') + '"'
+}
+
 android {
     namespace = "ltw.turbo"
     compileSdk = rootProject.ext.compileSdkVersion
     ndkVersion = "28.2.13676358"
+
+    buildFeatures {
+        buildConfig true
+    }
 
     externalNativeBuild {
         ndkBuild {
@@ -21,6 +32,9 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 4
         versionName "1.0.3-preview.1"
+        buildConfigField "String", "BUILD_COMMIT", buildConfigString(buildCommit)
+        buildConfigField "String", "BUILD_TIME", buildConfigString(buildTime)
+        buildConfigField "String", "CI_RUN", buildConfigString(ciRun)
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters "arm64-v8a"
