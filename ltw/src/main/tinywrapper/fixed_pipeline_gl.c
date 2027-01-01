@@ -275,14 +275,17 @@ void glMultiTexCoord2f(GLenum texture, GLfloat s, GLfloat t) {
 void glMultiTexCoord2fv(GLenum texture, const GLfloat* v) {
     if(!current_context || !v) return;
     if(texture == GL_TEXTURE0) fp_texcoord2f_raw(v[0], v[1]);
+    else if(texture == GL_TEXTURE1) glMultiTexCoord2f(texture, v[0], v[1]);
 }
 void glMultiTexCoord3f(GLenum texture, GLfloat s, GLfloat t, GLfloat r) {
     if(!current_context) return;
     if(texture == GL_TEXTURE0) fp_texcoord3f_raw(s, t, r);
+    else if(texture == GL_TEXTURE1) glMultiTexCoord2f(texture, s, t);
 }
 void glMultiTexCoord4f(GLenum texture, GLfloat s, GLfloat t, GLfloat r, GLfloat q) {
     if(!current_context) return;
     if(texture == GL_TEXTURE0) fp_texcoord4f_raw(s, t, r, q);
+    else if(texture == GL_TEXTURE1) glMultiTexCoord2f(texture, s, t);
 }
 void glMultiTexCoord2fARB(GLenum texture, GLfloat s, GLfloat t) { glMultiTexCoord2f(texture, s, t); }
 void glMultiTexCoord2fvARB(GLenum texture, const GLfloat* v) { glMultiTexCoord2fv(texture, v); }

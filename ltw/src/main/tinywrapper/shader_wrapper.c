@@ -65,6 +65,7 @@ typedef struct {
     size_t source_hash;      // djb2, primary hash
     size_t source_hash2;     // FNV-1a 64, secondary hash: two hashes make collisions practically impossible
     GLenum shader_type;
+    GLint shader_version;    // 优化器目标 GLSL 版本（跨 context 隔离）
     GLchar* optimized_source;
     size_t source_size;      // optimized source size, for memory accounting
     uint32_t access_count;   // LRU accounting
@@ -94,10 +95,12 @@ static inline size_t hash_fnv1a(const char* str) {
     return hash;
 }
 
-static GLchar* cache_lookup(size_t hash1, size_t hash2, GLenum shader_type) {
+static GLchar* cache_lookup(size_t hash1, size_t hash2, GLenum shader_type, GLint shader_version) {
     for (int i = 0; i < shader_cache_count; i++) {
         shader_cache_entry_t* e = &shader_cache[i];
-        if (e->source_hash == hash1 && e->source_hash2 == hash2 && e->shader_type == shader_type) {
+        if (e->source_hash == hash1 && e->source_hash2 == hash2 &&
+            e->shader_type == shader_type && e->shader_version == shader_version &&
+            e->optimized_source != NULL) {
             e->access_count++;
             e->last_access = get_timestamp();
             cache_hits++;
@@ -121,14 +124,33 @@ static int cache_evict_slot(void) {
     return lru;
 }
 
-static void cache_store(size_t hash1, size_t hash2, GLenum shader_type, const GLchar* optimized_source) {
+static void cache_store(size_t hash1, size_t hash2, GLenum shader_type,
+                        GLint shader_version, const GLchar* optimized_source) {
     if (optimized_source == NULL) return;
     size_t source_size = strlen(optimized_source) + 1;
 
     // Skip shaders too large to be worth caching
-    if (source_size > SHADER_CACHE_MAX_MEMORY / 2) {
+    if (source_size > SHADER_CACHE_MAX_MEMORY) {
         LTW_DEBUG_PRINTF("LTW: shader source too large for cache: %zu bytes", source_size);
         return;
+    }
+
+    // 先复制，strdup 失败时不能留下空槽或错误的计账。
+    GLchar* copy = strdup(optimized_source);
+    if (copy == NULL) return;
+
+    // 真正执行总内存上限：按 LRU 驱逐直到能放下新条目。
+    while (shader_cache_count > 0 &&
+           (cache_total_memory > SHADER_CACHE_MAX_MEMORY ||
+            source_size > SHADER_CACHE_MAX_MEMORY - cache_total_memory)) {
+        int victim = cache_evict_slot();
+        cache_total_memory -= shader_cache[victim].source_size;
+        free(shader_cache[victim].optimized_source);
+        shader_cache_count--;
+        if (victim != shader_cache_count) {
+            shader_cache[victim] = shader_cache[shader_cache_count];
+        }
+        memset(&shader_cache[shader_cache_count], 0, sizeof(shader_cache_entry_t));
     }
 
     int slot;
@@ -145,7 +167,8 @@ static void cache_store(size_t hash1, size_t hash2, GLenum shader_type, const GL
     e->source_hash = hash1;
     e->source_hash2 = hash2;
     e->shader_type = shader_type;
-    e->optimized_source = strdup(optimized_source);
+    e->shader_version = shader_version;
+    e->optimized_source = copy;
     e->source_size = source_size;
     e->access_count = 1;
     e->last_access = get_timestamp();
@@ -1170,7 +1193,9 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const*string, co
 
     size_t source_hash = hash_string(target_string);
     size_t source_hash2 = hash_fnv1a(target_string);
-    GLchar* cached_source = cache_lookup(source_hash, source_hash2, shader_info->shader_type);
+    GLint shader_version = current_context ? current_context->shader_version : 0;
+    GLchar* cached_source = cache_lookup(source_hash, source_hash2,
+                                         shader_info->shader_type, shader_version);
 
     if (cached_source != NULL) {
         char* new_source = strdup(cached_source);
@@ -1210,7 +1235,8 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const*string, co
             free(new_source);
             new_source = rewritten;
         }
-        cache_store(source_hash, source_hash2, shader_info->shader_type, new_source);
+        cache_store(source_hash, source_hash2, shader_info->shader_type,
+                    shader_version, new_source);
     }
     if(shader_info->source != NULL) free((void*)shader_info->source);
     shader_info->source = new_source;

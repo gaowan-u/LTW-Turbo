@@ -64,6 +64,11 @@ static void buffer_copier_release(GLenum target, GLint level, GLint x, GLint y, 
     if(target_query == GL_NONE) return;
     es3_functions.glGetIntegerv(target_query, &current_texbind);
     es3_functions.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, copier->destfb);
+    es3_functions.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    es3_functions.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    es3_functions.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+    es3_functions.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    es3_functions.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
     es3_functions.glBindFramebuffer(GL_READ_FRAMEBUFFER, copier->tempfb);
     es3_functions.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, target, current_texbind, level);
     es3_functions.glBlitFramebuffer(0, 0, w, h, x, y, x+w, y+h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
@@ -215,6 +220,12 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
     fp_flush_immediate_batch();
     if(format == GL_DEPTH_COMPONENT) {
         framebuffer_copier_t* copier = &current_context->framebuffer_copier;
+        if(width <= 0 || height <= 0 || !data) {
+            copier->depthData = NULL;
+            copier->depthWidth = 0;
+            copier->depthHeight = 0;
+            return;
+        }
         copier->depthData = data;
         copier->depthWidth = width;
         copier->depthHeight = height;
@@ -295,6 +306,11 @@ void glTexSubImage2D(GLenum target,
         framebuffer_copier_t* copier = &current_context->framebuffer_copier;
         if(width == copier->depthWidth && height == copier->depthHeight && copier->depthData == data) {
             buffer_copier_release(target, level, xoffset, yoffset, width, height);
+            // 一次延迟深度拷贝只消费一次；清掉指针避免后续同地址/尺寸的
+            // 无关上传误触发旧深度 blit。
+            copier->depthData = NULL;
+            copier->depthWidth = 0;
+            copier->depthHeight = 0;
             free(converted_data);
             return;
         }
@@ -329,6 +345,12 @@ void texture_blit_framebuffer(GLenum target,
     GLint texture;
     es3_functions.glGetIntegerv(get_textarget_query_param(target), &texture);
     es3_functions.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, copier->destfb);
+    // destfb 在颜色/深度路径间复用，先清掉旧附件再挂本次目标。
+    es3_functions.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    es3_functions.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    es3_functions.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+    es3_functions.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    es3_functions.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
     es3_functions.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, fb_attachment, target, texture, level);
     es3_functions.glBlitFramebuffer(x, y, width+x, height+y, xoffset, yoffset, width+xoffset, height+yoffset, fb_blit_bit, GL_NEAREST);
     es3_functions.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, current_context->draw_framebuffer);
