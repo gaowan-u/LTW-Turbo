@@ -491,6 +491,27 @@ static GLfloat* fp_quad_scratch = NULL;
 static GLsizei fp_quad_scratch_cap = 0;
 static GLfloat fp_current_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 
+// F3 调试屏背景矩形批处理（阶段 B）：F3 每行 drawRect 都是
+// glDrawArrays(GL_QUADS, POSITION, 4 顶点) + 关闭纹理 + 固定半透明底色。
+// 立即绘制会让 F3 每帧多出 30 次 draw call；这里把这些矩形复制进 CPU 缓冲，
+// 在矩阵/帧末冲刷点（popMatrix、swap、clear 等）合并成一次 glDrawArrays。
+// 严格限定为 F3 底色（0x90505050、无顶点色数组、无纹理、正交投影），
+// 其他 UI 矩形不命中时先冲刷已排队矩形再走原路径，保持绘制顺序。
+static GLfloat* fp_rect_vertices = NULL;
+static GLsizei fp_rect_vertex_count = 0;
+static GLsizei fp_rect_vertex_cap = 0;
+static GLfloat fp_rect_mvp[FP_MATRIX_SIZE];
+static bool fp_rect_alpha_test = false;
+static GLenum fp_rect_alpha_func = GL_ALWAYS;
+static GLfloat fp_rect_alpha_ref = 0.0f;
+static bool fp_rect_light_tint = false;
+static GLfloat fp_rect_light_color[4];
+static bool fp_rect_blend_enabled = false;
+static GLenum fp_rect_blend_sfactor_rgb = GL_ONE;
+static GLenum fp_rect_blend_dfactor_rgb = GL_ZERO;
+static GLenum fp_rect_blend_sfactor_alpha = GL_ONE;
+static GLenum fp_rect_blend_dfactor_alpha = GL_ZERO;
+
 // ---- 固定管线雾状态（GLSL 1.20 兼容着色器用）----
 // 桌面 glFog* 的参数由驱动保存，供 #version 120 着色器的 gl_Fog 结构体
 // 与 gl_FogFragCoord 使用。LTW 默认 shader 不渲染雾，但 mod 着色器会读。
@@ -661,6 +682,7 @@ static void fp_refresh_bound_texture(void);
 static void fp_batch_begin(void);
 static bool fp_batch_state_matches(GLenum mode);
 void fp_flush_immediate_batch(void);
+static void fp_flush_rect_batch(void);
 
 // ---- 内部工具 ----
 static void fp_mat_mul(GLfloat* out, const GLfloat* a, const GLfloat* b) {
@@ -1453,6 +1475,8 @@ static bool fp_batch_state_matches(GLenum mode) {
 // 一次性提交当前批次。应用侧任何可能改变绘制顺序/目标/状态的入口
 // （glDrawArrays、glClear、glReadPixels、eglSwapBuffers 等）都必须先调用。
 void fp_flush_immediate_batch(void) {
+    // 先提交排队的 F3 背景矩形（在文字批次之下），再提交文字批次。
+    fp_flush_rect_batch();
     if(!fp_batch_active) return;
     if(fp_immediate_count == 0) {
         // 空批次：直接作废，避免旧状态快照被后续不同状态的图元沿用
@@ -1669,6 +1693,10 @@ void fp_init(void) {
     fp_immediate_capacity = 0;
     free(fp_immediate_vertices); // 上一 context 遗留的缓冲一并释放，避免泄漏
     fp_immediate_vertices = NULL;
+    free(fp_rect_vertices);
+    fp_rect_vertices = NULL;
+    fp_rect_vertex_count = 0;
+    fp_rect_vertex_cap = 0;
     free(fp_batch_prim_starts);
     fp_batch_prim_starts = NULL;
     fp_batch_prim_count = 0;
@@ -1997,9 +2025,10 @@ void fp_normal3fv(const GLfloat* v) { if(v) fp_normal3f(v[0], v[1], v[2]); }
 
 // ---- 客户端数组 ----
 static GLint fp_current_abo(void) {
-    GLint abo = 0;
-    es3_functions.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abo);
-    return abo;
+    // 所有 ARRAY_BUFFER 绑定都经 glBindBuffer 包装器维护在
+    // current_context->bound_buffers[0]，无需每次 glVertexPointer 都做
+    // 一次同步 glGetIntegerv（F3 每行 drawRect 都会设置顶点指针）。
+    return current_context ? (GLint)current_context->bound_buffers[0] : 0;
 }
 
 void fp_vertex_pointer(GLint size, GLenum type, GLsizei stride, const void* pointer) {
@@ -2720,6 +2749,317 @@ static void fp_set_default_uniforms(void) {
             }
         }
     }
+}
+
+// ---- F3 背景矩形批处理（阶段 B）----
+// F3 背景矩形固定颜色 -1873784752 = 0x90505050（ARGB）
+static bool fp_rect_color_is_f3(const GLfloat* c) {
+    if(!c) return false;
+    const GLfloat rgb = 80.0f / 255.0f;
+    const GLfloat alpha = 144.0f / 255.0f;
+    return fabsf(c[0] - rgb) < 1.0e-4f &&
+           fabsf(c[1] - rgb) < 1.0e-4f &&
+           fabsf(c[2] - rgb) < 1.0e-4f &&
+           fabsf(c[3] - alpha) < 1.0e-4f;
+}
+
+static void fp_rect_capture_state(const GLfloat* mvp) {
+    memcpy(fp_rect_mvp, mvp, sizeof(fp_rect_mvp));
+    fp_rect_alpha_test = fp_alpha_test;
+    fp_rect_alpha_func = fp_alpha_test_func;
+    fp_rect_alpha_ref = fp_alpha_ref;
+    fp_rect_light_tint = fp_light_tint;
+    memcpy(fp_rect_light_color, fp_texenv_state[1].color, sizeof(fp_rect_light_color));
+    fp_rect_blend_enabled = fp_blend_enabled;
+    fp_rect_blend_sfactor_rgb = fp_blend_sfactor_rgb;
+    fp_rect_blend_dfactor_rgb = fp_blend_dfactor_rgb;
+    fp_rect_blend_sfactor_alpha = fp_blend_sfactor_alpha;
+    fp_rect_blend_dfactor_alpha = fp_blend_dfactor_alpha;
+}
+
+static bool fp_rect_state_matches(const GLfloat* mvp) {
+    return memcmp(fp_rect_mvp, mvp, sizeof(fp_rect_mvp)) == 0 &&
+           fp_rect_alpha_test == fp_alpha_test &&
+           fp_rect_alpha_func == fp_alpha_test_func &&
+           fp_rect_alpha_ref == fp_alpha_ref &&
+           fp_rect_light_tint == fp_light_tint &&
+           memcmp(fp_rect_light_color, fp_texenv_state[1].color,
+                  sizeof(fp_rect_light_color)) == 0 &&
+           fp_rect_blend_enabled == fp_blend_enabled &&
+           fp_rect_blend_sfactor_rgb == fp_blend_sfactor_rgb &&
+           fp_rect_blend_dfactor_rgb == fp_blend_dfactor_rgb &&
+           fp_rect_blend_sfactor_alpha == fp_blend_sfactor_alpha &&
+           fp_rect_blend_dfactor_alpha == fp_blend_dfactor_alpha;
+}
+
+static void fp_rect_write_vertex(GLfloat* dst, const uint8_t* pos, const GLfloat* color) {
+    GLfloat x = 0.0f, y = 0.0f, z = 0.0f;
+    memcpy(&x, pos, sizeof(x));
+    memcpy(&y, pos + sizeof(x), sizeof(y));
+    memcpy(&z, pos + 2 * sizeof(x), sizeof(z));
+    dst[0] = x;
+    dst[1] = y;
+    dst[2] = z;
+    dst[3] = color[0];
+    dst[4] = color[1];
+    dst[5] = color[2];
+    dst[6] = color[3];
+    dst[7] = 0.0f;
+    dst[8] = 0.0f;
+}
+
+// 提交排队的 F3 矩形。使用独立 CPU 缓冲，不触碰正在积攒的即时模式文字顶点；
+// 绘制时套用录制时快照（MVP/alpha/blend/light tint），结束后完整恢复调用前状态。
+static void fp_flush_rect_batch(void) {
+    if(fp_rect_vertex_count <= 0) return;
+    if(!current_context) { fp_rect_vertex_count = 0; return; }
+    fp_ensure_program();
+    if(!fp_program) { fp_rect_vertex_count = 0; return; }
+
+    // 保存固定管线 CPU 状态
+    bool saved_tex_enabled = fp_texture_enabled[0];
+    bool saved_light_tint = fp_light_tint;
+    GLfloat saved_light_color[4];
+    memcpy(saved_light_color, fp_texenv_state[1].color, sizeof(saved_light_color));
+    bool saved_alpha_test = fp_alpha_test;
+    GLenum saved_alpha_func = fp_alpha_test_func;
+    GLfloat saved_alpha_ref = fp_alpha_ref;
+    GLfloat saved_color[4];
+    memcpy(saved_color, fp_current_color, sizeof(saved_color));
+    bool saved_immediate_active = fp_immediate_active;
+    bool saved_client_uv1 = fp_client_uv1_active;
+    bool saved_lm_const = fp_lightmap_const_active;
+    bool saved_gui_shading = fp_gui_item_shading_active;
+    bool saved_nofarclip = fp_draw_nofarclip;
+    bool saved_client_color_active = fp_client_color_active;
+    GLfloat saved_proj[FP_MATRIX_SIZE];
+    GLfloat saved_model[FP_MATRIX_SIZE];
+    memcpy(saved_proj,
+           fp_matrix_stack[FP_MATRIX_PROJECTION][fp_matrix_top[FP_MATRIX_PROJECTION]],
+           sizeof(saved_proj));
+    memcpy(saved_model,
+           fp_matrix_stack[FP_MATRIX_MODELVIEW][fp_matrix_top[FP_MATRIX_MODELVIEW]],
+           sizeof(saved_model));
+
+    // 保存 GL 侧状态（VAO/ABO/program/blend）
+    GLint old_vao = (GLint)fp_bound_vao;
+    GLint old_array_buffer = (GLint)current_context->bound_buffers[0];
+    GLint old_program = (GLint)current_context->program;
+    bool saved_blend_enabled = fp_blend_enabled;
+    GLenum saved_bs_rgb = fp_blend_sfactor_rgb;
+    GLenum saved_bd_rgb = fp_blend_dfactor_rgb;
+    GLenum saved_bs_alpha = fp_blend_sfactor_alpha;
+    GLenum saved_bd_alpha = fp_blend_dfactor_alpha;
+
+    glBindBuffer(GL_ARRAY_BUFFER, fp_vbo);
+    es3_functions.glBufferData(GL_ARRAY_BUFFER,
+                               (GLsizeiptr)fp_rect_vertex_count * FP_VERTEX_BYTES,
+                               fp_rect_vertices, GL_STREAM_DRAW);
+
+    // 套用矩形批次快照
+    fp_texture_enabled[0] = false;
+    fp_light_tint = fp_rect_light_tint;
+    memcpy(fp_texenv_state[1].color, fp_rect_light_color, sizeof(fp_rect_light_color));
+    fp_alpha_test = fp_rect_alpha_test;
+    fp_alpha_test_func = fp_rect_alpha_func;
+    fp_alpha_ref = fp_rect_alpha_ref;
+    fp_immediate_active = true; // 强制 uUseColor=1，使用逐顶点颜色
+    fp_client_uv1_active = false;
+    fp_lightmap_const_active = false;
+    fp_gui_item_shading_active = false;
+    fp_draw_nofarclip = false;
+    fp_client_color_active = false;
+    fp_mat_identity(fp_matrix_stack[FP_MATRIX_PROJECTION][fp_matrix_top[FP_MATRIX_PROJECTION]]);
+    memcpy(fp_matrix_stack[FP_MATRIX_MODELVIEW][fp_matrix_top[FP_MATRIX_MODELVIEW]],
+           fp_rect_mvp, sizeof(fp_rect_mvp));
+
+    fp_gl_bind_vao(fp_vao);
+    fp_raw_use_program(fp_program);
+    if(current_context) current_context->program = fp_program;
+    fp_set_default_uniforms();
+    es3_functions.glEnableVertexAttribArray(FP_ATTR_POS);
+    es3_functions.glEnableVertexAttribArray(FP_ATTR_COLOR);
+    es3_functions.glEnableVertexAttribArray(FP_ATTR_UV);
+    es3_functions.glDisableVertexAttribArray(FP_ATTR_UV1);
+    es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
+    es3_functions.glVertexAttribPointer(FP_ATTR_POS, 3, GL_FLOAT, GL_FALSE, FP_VERTEX_BYTES, NULL);
+    es3_functions.glVertexAttribPointer(FP_ATTR_COLOR, 4, GL_FLOAT, GL_FALSE, FP_VERTEX_BYTES,
+                                        (const void*)(3 * sizeof(GLfloat)));
+    es3_functions.glVertexAttribPointer(FP_ATTR_UV, 2, GL_FLOAT, GL_FALSE, FP_VERTEX_BYTES,
+                                        (const void*)(7 * sizeof(GLfloat)));
+    fp_invalidate_attr_cache();
+
+    if(fp_rect_blend_enabled) es3_functions.glEnable(GL_BLEND);
+    else es3_functions.glDisable(GL_BLEND);
+    es3_functions.glBlendFuncSeparate(fp_rect_blend_sfactor_rgb,
+                                      fp_rect_blend_dfactor_rgb,
+                                      fp_rect_blend_sfactor_alpha,
+                                      fp_rect_blend_dfactor_alpha);
+    es3_functions.glDrawArrays(GL_TRIANGLES, 0, fp_rect_vertex_count);
+
+    // 恢复 GL 状态
+    if(saved_blend_enabled) es3_functions.glEnable(GL_BLEND);
+    else es3_functions.glDisable(GL_BLEND);
+    es3_functions.glBlendFuncSeparate(saved_bs_rgb, saved_bd_rgb,
+                                      saved_bs_alpha, saved_bd_alpha);
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)old_array_buffer);
+    fp_gl_bind_vao((GLuint)old_vao);
+    dl_current_vao = (GLuint)old_vao;
+    if(old_program == 0) {
+        if(current_context) current_context->program = 0;
+    } else if(old_program != (GLint)fp_program) {
+        fp_raw_use_program((GLuint)old_program);
+        if(current_context) current_context->program = (GLuint)old_program;
+    }
+
+    // 恢复固定管线 CPU 状态
+    fp_texture_enabled[0] = saved_tex_enabled;
+    fp_light_tint = saved_light_tint;
+    memcpy(fp_texenv_state[1].color, saved_light_color, sizeof(saved_light_color));
+    fp_alpha_test = saved_alpha_test;
+    fp_alpha_test_func = saved_alpha_func;
+    fp_alpha_ref = saved_alpha_ref;
+    memcpy(fp_current_color, saved_color, sizeof(saved_color));
+    fp_immediate_active = saved_immediate_active;
+    fp_client_uv1_active = saved_client_uv1;
+    fp_lightmap_const_active = saved_lm_const;
+    fp_gui_item_shading_active = saved_gui_shading;
+    fp_draw_nofarclip = saved_nofarclip;
+    fp_client_color_active = saved_client_color_active;
+    memcpy(fp_matrix_stack[FP_MATRIX_PROJECTION][fp_matrix_top[FP_MATRIX_PROJECTION]],
+           saved_proj, sizeof(saved_proj));
+    memcpy(fp_matrix_stack[FP_MATRIX_MODELVIEW][fp_matrix_top[FP_MATRIX_MODELVIEW]],
+           saved_model, sizeof(saved_model));
+    if(dl_replay_active) dl_replay_dirty = true;
+    fp_rect_vertex_count = 0;
+}
+
+// 尝试把一次 F3 背景矩形绘制加入 CPU 批次。返回 true 表示已接管本次绘制；
+// 返回 false 表示调用方应走原绘制路径（若已有排队矩形会先冲刷，保持顺序）。
+bool fp_try_queue_gui_rect(GLenum mode, GLint first, GLsizei count) {
+    if(!current_context) return false;
+
+    bool eligible = false;
+    const uint8_t* src = NULL;
+    size_t stride = 0;
+    int src_kind = 0; // 1=CPU client array, 2=VBO upload cache
+    if(mode == GL_QUADS && first == 0 && count == 4 &&
+       current_context->program == 0 &&
+       !dl_replay_active && !dl_is_compiling() &&
+       fp_is_orthographic_projection() &&
+       !fp_texture_enabled[0] &&
+       fp_client_vertex_enabled && fp_client_vertex_size == 3 &&
+       fp_client_vertex_type == GL_FLOAT &&
+       !fp_client_color_enabled &&
+       !fp_client_texcoord1_touched &&
+       fp_blend_enabled &&
+       fp_blend_sfactor_rgb == GL_SRC_ALPHA &&
+       fp_blend_dfactor_rgb == GL_ONE_MINUS_SRC_ALPHA &&
+       fp_blend_sfactor_alpha == GL_ONE &&
+       fp_blend_dfactor_alpha == GL_ZERO &&
+       fp_rect_color_is_f3(fp_current_color)) {
+        size_t vsize = fp_client_vertex_stride ? (size_t)fp_client_vertex_stride : 12;
+        if(vsize == 12) {
+            if(fp_client_vertex_abo == 0) {
+                if(fp_client_vertex_ptr) {
+                    src = (const uint8_t*)fp_client_vertex_ptr + (size_t)first * vsize;
+                    stride = vsize;
+                    src_kind = 1;
+                }
+            } else if(fp_vbo_upload_cache.abo == (GLuint)fp_client_vertex_abo &&
+                      fp_vbo_upload_cache.data) {
+                intptr_t buf_off = (intptr_t)fp_client_vertex_ptr +
+                                   (intptr_t)((size_t)first * vsize);
+                if(buf_off >= fp_vbo_upload_cache.offset) {
+                    size_t rel = (size_t)(buf_off - fp_vbo_upload_cache.offset);
+                    size_t need = (size_t)(count - 1) * vsize + 12;
+                    if(rel <= (size_t)fp_vbo_upload_cache.size &&
+                       need <= (size_t)fp_vbo_upload_cache.size - rel) {
+                        src = (const uint8_t*)fp_vbo_upload_cache.data + rel;
+                        stride = vsize;
+                        src_kind = 2;
+                    }
+                }
+            }
+        }
+        if(src) eligible = true;
+    }
+
+    if(!eligible) {
+        // 诊断：F3 底色矩形若没命中（例如格式/状态变化），打一次日志便于排查。
+        static bool diag_reject = false;
+        if(!diag_reject && mode == GL_QUADS && first == 0 && count == 4 &&
+           fp_rect_color_is_f3(fp_current_color)) {
+            diag_reject = true;
+            LTW_ERROR_PRINTF("[RECT] reject prog=%u replay=%d comp=%d ortho=%d tex=%d "
+                             "ven=%d vsize=%d vtype=0x%x vstride=%d colen=%d uv1t=%d "
+                             "blend=%d bf=0x%x/0x%x/0x%x/0x%x abo=%d src=%p",
+                             current_context->program, dl_replay_active ? 1 : 0,
+                             dl_is_compiling() ? 1 : 0,
+                             fp_is_orthographic_projection() ? 1 : 0,
+                             fp_texture_enabled[0] ? 1 : 0,
+                             fp_client_vertex_enabled ? 1 : 0, fp_client_vertex_size,
+                             (unsigned)fp_client_vertex_type, fp_client_vertex_stride,
+                             fp_client_color_enabled ? 1 : 0,
+                             fp_client_texcoord1_touched ? 1 : 0,
+                             fp_blend_enabled ? 1 : 0,
+                             (unsigned)fp_blend_sfactor_rgb,
+                             (unsigned)fp_blend_dfactor_rgb,
+                             (unsigned)fp_blend_sfactor_alpha,
+                             (unsigned)fp_blend_dfactor_alpha,
+                             fp_client_vertex_abo, fp_client_vertex_ptr);
+        }
+        if(fp_rect_vertex_count > 0) fp_flush_immediate_batch();
+        return false;
+    }
+
+    GLfloat mvp[FP_MATRIX_SIZE];
+    fp_mat_mul(mvp,
+               fp_matrix_stack[FP_MATRIX_PROJECTION][fp_matrix_top[FP_MATRIX_PROJECTION]],
+               fp_matrix_stack[FP_MATRIX_MODELVIEW][fp_matrix_top[FP_MATRIX_MODELVIEW]]);
+
+    if(fp_rect_vertex_count > 0 && !fp_rect_state_matches(mvp))
+        fp_flush_rect_batch();
+    if(fp_rect_vertex_count > 0 && fp_rect_vertex_count + 6 > FP_MAX_VERTICES)
+        fp_flush_rect_batch();
+    if(fp_rect_vertex_count == 0)
+        fp_rect_capture_state(mvp);
+
+    if(fp_rect_vertex_count + 6 > fp_rect_vertex_cap) {
+        GLsizei newcap = fp_rect_vertex_cap ? fp_rect_vertex_cap * 2 : 256;
+        if(newcap < fp_rect_vertex_count + 6) newcap = fp_rect_vertex_count + 6;
+        if(newcap > FP_MAX_VERTICES) newcap = FP_MAX_VERTICES;
+        GLfloat* nb = (GLfloat*)realloc(fp_rect_vertices,
+                                        (size_t)newcap * FP_VERTEX_BYTES);
+        if(!nb) {
+            if(fp_rect_vertex_count > 0) fp_flush_rect_batch();
+            return false;
+        }
+        fp_rect_vertices = nb;
+        fp_rect_vertex_cap = newcap;
+    }
+
+    static bool diag_hit = false;
+    if(!diag_hit) {
+        diag_hit = true;
+        LTW_ERROR_PRINTF("[RECT] queue src=%s stride=%d abo=%d",
+                         src_kind == 1 ? "cpu" : "vbo", (int)stride,
+                         fp_client_vertex_abo);
+    }
+
+    const uint8_t* v0 = src;
+    const uint8_t* v1 = src + stride;
+    const uint8_t* v2 = src + 2 * stride;
+    const uint8_t* v3 = src + 3 * stride;
+    GLfloat* out = fp_rect_vertices + (size_t)fp_rect_vertex_count * FP_STRIDE;
+    fp_rect_write_vertex(out + 0 * FP_STRIDE, v0, fp_current_color);
+    fp_rect_write_vertex(out + 1 * FP_STRIDE, v1, fp_current_color);
+    fp_rect_write_vertex(out + 2 * FP_STRIDE, v2, fp_current_color);
+    fp_rect_write_vertex(out + 3 * FP_STRIDE, v0, fp_current_color);
+    fp_rect_write_vertex(out + 4 * FP_STRIDE, v2, fp_current_color);
+    fp_rect_write_vertex(out + 5 * FP_STRIDE, v3, fp_current_color);
+    fp_rect_vertex_count += 6;
+    return true;
 }
 
 // 绑定默认 program。返回 true 表示成功（调用方须配对调用 fp_unbind_default_program）。

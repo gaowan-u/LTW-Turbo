@@ -1190,6 +1190,8 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     // 绘制一致）；矩阵/纹理/状态变化都会冲刷，批次不会跨绘制段。
     // 显示列表编译期间：录制快照，编译期不真正绘制
     if(fp_dl_capture_client_draw(mode, first, count, false, 0, NULL)) return;
+    // F3 背景矩形合批：命中则延后到 popMatrix/帧末一次提交
+    if(fp_try_queue_gui_rect(mode, first, count)) return;
     if(ltw_quads_draw_arrays(mode, first, count)) return;
     if(fp_try_draw_arrays(mode, first, count)) return;
     current_context->fast_gl.glDrawArrays(mode, first, count);

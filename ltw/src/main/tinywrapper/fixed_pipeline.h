@@ -196,6 +196,8 @@ void fp_notify_eab_bind(void);
 bool fp_app_eab_used(void);
 // 应用侧 generic attribute 调用后使 fp_vao 启用位图缓存失效
 void fp_invalidate_attr_cache(void);
+// F3 背景矩形批处理：命中返回 true（本次绘制已入队），否则返回 false
+bool fp_try_queue_gui_rect(GLenum mode, GLint first, GLsizei count);
 
 // 上传客户端数组到内部 VBO 并设置 attribute（在绘制前调用，count 为顶点数）。
 // GLES 3.x 禁止客户端数组指针，MC 1.12 的 glVertexPointer 传 CPU 指针，
