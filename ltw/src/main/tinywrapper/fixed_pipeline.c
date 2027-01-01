@@ -2310,12 +2310,18 @@ void fp_notify_texture_bind_tex(GLuint texture) {
     }
 }
 
-// 纹理被删除：若恰好是固定管线缓存的 unit0/unit1 绑定，标记失效，
+// 纹理被删除：若恰好是固定管线缓存的 unit0/unit1 绑定，同步清除并让
 // 下次绘制前向驱动刷新一次（删除当前绑定纹理会隐式解绑）。
 void fp_notify_texture_delete(GLuint texture) {
     if(!texture) return;
-    if(texture == fp_bound_texture || texture == fp_bound_texture1) {
+    if(texture == fp_bound_texture) {
+        fp_bound_texture = 0;
+        fp_bound_single_channel = false;
         fp_bound_texture_valid = false;
+    }
+    if(texture == fp_bound_texture1) {
+        fp_bound_texture1 = 0;
+        fp_bound_texture1_color_tex = false;
     }
 }
 
