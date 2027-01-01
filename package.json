@@ -1,6 +1,6 @@
 {
   "name": "ltw-turbo-local",
-  "version": "1.0.3-preview.1",
+  "version": "1.0.3",
   "description": "",
   "main": "index.js",
   "scripts": {

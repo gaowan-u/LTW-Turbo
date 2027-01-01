@@ -4,11 +4,9 @@
 
 > ### **⚠️ 项目状态 (Project Status)**
 >
-> 请注意，LTW-Turbo 目前仍处于**早期积极开发阶段**。
+> 当前已发布 **v1.0.3** 正式版，重点完成了性能优化、渲染兼容性修复与 App 端完善。
 >
-> 当前代码库主要作为项目重启的起点，核心功能尚在重写和开发中。因此，当前版本并非稳定的正式版，主要用于开发和测试，可能存在功能不全或不稳定的情况。
->
-> 感谢您的关注与耐心等待！
+> 项目仍在持续开发中，后续版本会继续提升经典版本的兼容性与稳定性，欢迎反馈问题。
 
 ## 关于项目 (About the Project)
 
@@ -63,6 +61,15 @@ cd capacitor-android
 ```
 
 APK 输出位于 `capacitor-android/app/build/outputs/apk/debug/app-debug.apk`。
+
+构建正式版 APK（需配置签名密钥）：
+
+```bash
+cd capacitor-android
+./gradlew assembleRelease --parallel --build-cache --configuration-cache
+```
+
+APK 输出位于 `capacitor-android/app/build/outputs/apk/release/app-release.apk`。
 
 ## 贡献 (Contributing)
 
