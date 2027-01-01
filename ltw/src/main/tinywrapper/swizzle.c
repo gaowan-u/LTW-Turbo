@@ -87,6 +87,7 @@ static texture_swizzle_track_t* get_swizzle_track(GLenum target) {
         track->goofy_byte_order = GL_FALSE;
         track->upload_bgra = GL_FALSE;
         track->has_pending_update = GL_FALSE;
+        track->app_swizzle_set = GL_FALSE;
         track->texture_target = target;
         unordered_map_put(current_context->texture_swztrack_map, (void*)texture, track);
     }
@@ -104,6 +105,14 @@ INTERNAL void swizzle_reset_texture(GLenum target) {
     texture_swizzle_track_t* track = get_swizzle_track(target);
     if(!track) return;
 
+    // 应用没显式设过 swizzle 时强制回默认 RGBA：部分驱动查询返回值不可靠，
+    // CPU 侧 BGRA->RGBA 转换后不能把异常 swizzle 再套到字形纹理上。
+    if(!track->app_swizzle_set) {
+        track->original_swizzle[0] = GL_RED;
+        track->original_swizzle[1] = GL_GREEN;
+        track->original_swizzle[2] = GL_BLUE;
+        track->original_swizzle[3] = GL_ALPHA;
+    }
     track->goofy_byte_order = GL_FALSE;
     track->upload_bgra = GL_FALSE;
     apply_swizzles(target, track);
@@ -207,6 +216,7 @@ INTERNAL void swizzle_process_swizzle_param(GLenum target, GLenum swizzle_param,
     }
     texture_swizzle_track_t* track = get_swizzle_track(target);
     if(track == NULL) return;
+    track->app_swizzle_set = GL_TRUE;
     switch(swizzle_param) {
         case GL_TEXTURE_SWIZZLE_R:
         case GL_TEXTURE_SWIZZLE_G:

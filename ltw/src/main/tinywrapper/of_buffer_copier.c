@@ -257,8 +257,8 @@ void glTexSubImage2D(GLenum target,
     // 避免单通道/三通道上传时越界访问 p[1023]。
     bool trace_lm_format = (format == GL_RGBA || format == GL_BGRA_EXT) &&
                            (type == GL_UNSIGNED_BYTE || type == 0x8367);
-    if(ltw_config_get_bool("lightmapTrace", false) && trace_lm_format &&
-       width == 16 && height == 16 && data) {
+    if(trace_lm_format && width == 16 && height == 16 && data &&
+       ltw_config_get_bool("lightmapTrace", false)) {
         const unsigned char* p = (const unsigned char*)data;
         // 首像素(0,0)与末像素(15,15)（BGRA，每像素 4B；pixel15 = off60，
         // pixel255 = off1020）——用于确认满亮角 (15,15) 是否白。
