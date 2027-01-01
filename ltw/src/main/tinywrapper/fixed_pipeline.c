@@ -2299,11 +2299,11 @@ void fp_set_blend_func_separate(GLenum sfactorRGB, GLenum dfactorRGB,
 // 旧版 Forge mod 也可能用 GL_ALL_ATTRIB_BITS。未实现的状态组保持现状
 // （与之前的空实现相同），已实现的组按桌面语义保存/恢复。
 #define FP_ATTRIB_STACK_DEPTH 16
-#define FP_ATTRIB_DRIVER_CAP_COUNT 9
+#define FP_ATTRIB_DRIVER_CAP_COUNT 8
 static const GLenum fp_attrib_driver_caps[FP_ATTRIB_DRIVER_CAP_COUNT] = {
     GL_DEPTH_TEST, GL_CULL_FACE, GL_SCISSOR_TEST, GL_STENCIL_TEST,
     GL_POLYGON_OFFSET_FILL, GL_DITHER, GL_SAMPLE_ALPHA_TO_COVERAGE,
-    GL_SAMPLE_COVERAGE, GL_COLOR_LOGIC_OP
+    GL_SAMPLE_COVERAGE
 };
 typedef struct {
     GLbitfield mask;
