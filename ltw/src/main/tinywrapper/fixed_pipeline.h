@@ -154,6 +154,8 @@ void fp_notify_texture_bind(void);
 // glBindTexture(GL_TEXTURE_2D) 包装器直接通知绑定对象：unit0 的绑定状态用
 // CPU 维护，避免每次绑定都向驱动查询（纹理格式单通道判断走本地缓存）。
 void fp_notify_texture_bind_tex(GLuint texture);
+// 纹理删除后使固定管线缓存的绑定失效（若删的是当前绑定纹理，驱动会隐式解绑）。
+void fp_notify_texture_delete(GLuint texture);
 // 纹理内容/格式可能变化后调用（glTexImage2D / glCopyTexImage2D 等），
 // 使固定管线的纹理格式缓存失效。
 void fp_texture_upload_invalidate(void);

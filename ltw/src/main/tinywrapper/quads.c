@@ -226,11 +226,48 @@ static uint32_t* quads_read_indices(GLenum type, GLsizei count, const void* indi
     return out;
 }
 
+// 确保展开用的可复用缓冲区容量足够
+static bool quads_ensure_expanded(GLsizei quads);
+
+// 客户端数组 QUADS（first==0）的展开索引只取决于 quad 序号：第 q 个 quad
+// 固定为 4q,4q+1,4q+2,4q,4q+2,4q+3。任意较小 quad 数都是更大模式的前缀，
+// 因此维护一个按容量倍增的常驻索引缓冲，绘制时零上传；区块每帧上百次
+// 绘制不再重复 glBufferData（旧实现按 (first,count) 只缓存上一份，相邻
+// 区块顶点数不同导致几乎每次绘制都重传整份展开索引）。
+static bool quads_pattern_upload(context_t* ctx, GLsizei quads) {
+    if(!ctx || ctx->quads_pattern_buffer == 0 || quads <= 0) return false;
+    GLsizei newcap = ctx->quads_pattern_quads > 0 ? ctx->quads_pattern_quads : 256;
+    while(newcap < quads) {
+        if(newcap > (1 << 20)) { newcap = quads; break; }
+        newcap *= 2;
+    }
+    size_t elems = (size_t)newcap * 6;
+    uint32_t* tmp = (uint32_t*)malloc(elems * sizeof(uint32_t));
+    if(!tmp) return false;
+    for(GLsizei q = 0; q < newcap; q++) {
+        uint32_t base = (uint32_t)(q * 4);
+        uint32_t* t = tmp + (size_t)q * 6;
+        t[0] = base;
+        t[1] = base + 1;
+        t[2] = base + 2;
+        t[3] = base;
+        t[4] = base + 2;
+        t[5] = base + 3;
+    }
+    es3_functions.glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                               (GLsizeiptr)(elems * sizeof(uint32_t)),
+                               tmp, GL_STATIC_DRAW);
+    free(tmp);
+    ctx->quads_pattern_quads = newcap;
+    return true;
+}
+
 // 把展开后的索引上传到临时 ELEMENT_ARRAY_BUFFER 并绘制。
 // first/count 仅客户端数组（非索引）路径使用：展开结果只取决于二者，
-// 与顶点内容无关，相同参数时可跳过重复上传。client_arrays 为 true 表示
-// 非索引 glDrawArrays（源索引即 first..first+count-1），false 表示索引路径
-// （源索引每次调用内容可变，src_ebo==0 时一律重新上传）。
+// 与顶点内容无关；first==0 走常驻模式缓冲（零上传），first!=0 才回退
+// scratch 上传。client_arrays 为 true 表示非索引 glDrawArrays（源索引即
+// first..first+count-1），false 表示索引路径（源索引每次调用内容可变，
+// src_ebo==0 时一律重新上传）。
 static void quads_draw_triangles(GLsizei quads, const uint32_t* indices, GLuint src_ebo, uint64_t src_gen,
                                  GLint first, GLsizei count, bool client_arrays) {
     context_t* ctx = current_context;
@@ -265,13 +302,35 @@ static void quads_draw_triangles(GLsizei quads, const uint32_t* indices, GLuint 
             upload_client = true;
         }
     }
+    // 客户端数组（非索引）且 first==0 的 QUADS：展开索引与顶点内容无关，
+    // 用常驻模式索引缓冲绘制，免去每次 glBufferData。
+    bool use_pattern = client_arrays && first == 0 && quads > 0;
+    GLuint draw_ebo = ctx->quads_scratch_buffer;
+    if(use_pattern) {
+        if(ctx->quads_pattern_buffer == 0)
+            es3_functions.glGenBuffers(1, &ctx->quads_pattern_buffer);
+        if(ctx->quads_pattern_buffer != 0)
+            draw_ebo = ctx->quads_pattern_buffer;
+        else
+            use_pattern = false;
+    }
     // GL_ELEMENT_ARRAY_BUFFER 绑定属于当前 VAO：fp_bind_default_program 已切到
-    // 私有 fp_vao，必须在这里把 scratch EBO 绑进 fp_vao，再上传索引并绘制，
+    // 私有 fp_vao，必须在这里把 EBO 绑进 fp_vao，再上传索引并绘制，
     // 否则 glDrawElements 会读到 fp_vao 里残留的旧 EBO（时序相关，偶发黑块）。
-    es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->quads_scratch_buffer);
+    es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, draw_ebo);
+    if(use_pattern && ctx->quads_pattern_quads < quads) {
+        if(!quads_pattern_upload(ctx, quads)) {
+            // 模式缓冲扩容失败：回退 scratch 路径
+            use_pattern = false;
+            draw_ebo = ctx->quads_scratch_buffer;
+            es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, draw_ebo);
+        }
+    }
     // 同一来源 EBO + 同一数据版本 + 同样顶点数时，scratch 内容未变，跳过重新上传
     bool skip_upload;
-    if(src_ebo != 0) {
+    if(use_pattern) {
+        skip_upload = true;
+    } else if(src_ebo != 0) {
         skip_upload = (src_gen != 0 &&
                        ctx->quads_last_ebo == src_ebo &&
                        ctx->quads_last_gen == src_gen &&
@@ -286,9 +345,21 @@ static void quads_draw_triangles(GLsizei quads, const uint32_t* indices, GLuint 
         skip_upload = false;
     }
     if(!skip_upload) {
+        const uint32_t* upload_indices = indices;
+        if(!upload_indices && client_arrays) {
+            // 模式缓冲不可用时的兜底：现场生成展开索引
+            if(!quads_ensure_expanded(quads)) return;
+            for(GLsizei q = 0; q < quads; q++) {
+                uint32_t base = (uint32_t)(first + q * 4);
+                uint32_t* t = ctx->quads_expanded + (size_t)q * 6;
+                t[0] = base; t[1] = base + 1; t[2] = base + 2;
+                t[3] = base; t[4] = base + 2; t[5] = base + 3;
+            }
+            upload_indices = ctx->quads_expanded;
+        }
         es3_functions.glBufferData(GL_ELEMENT_ARRAY_BUFFER,
                                    (GLsizeiptr)tri_count * 4,
-                                   indices, GL_STREAM_DRAW);
+                                   upload_indices, GL_STREAM_DRAW);
         if(src_ebo != 0) {
             ctx->quads_last_ebo = src_ebo;
             ctx->quads_last_gen = src_gen;
@@ -364,6 +435,11 @@ bool ltw_quads_draw_arrays(GLenum mode, GLint first, GLsizei count) {
 
     GLsizei quads = count >> 2;
     if(!quads_ensure_expanded(quads)) return false;
+    if(first == 0) {
+        // first==0 走常驻模式索引缓冲（quads_draw_triangles 内），无需现场展开
+        quads_draw_triangles(quads, NULL, 0, 0, 0, count, true);
+        return true;
+    }
     // 非索引路径的源索引就是 first..first+count-1，直接生成展开结果，
     // 免去临时数组的 malloc/展开两趟开销
     for(GLsizei q = 0; q < quads; q++) {

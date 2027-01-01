@@ -2122,9 +2122,8 @@ void fp_set_active_texture(GLuint unit) {
                          (int)ltw_tex_trace_frame);
     }
     fp_active_texture = unit;
-    if(unit == GL_TEXTURE0) {
-        fp_refresh_bound_texture();
-    }
+    // unit0 绑定由 glBindTexture 包装器按活动单元 CPU 跟踪（fp_notify_texture_bind_tex），
+    // 切回 unit0 不需要向驱动查询（省每次 glActiveTexture(GL_TEXTURE0) 的 2 次同步查询）。
 }
 
 // MathCode: 只有 unit1（光照贴图）的“GL_INTERPOLATE + 常量色 + SRC_ALPHA 因子”组合
@@ -2308,6 +2307,15 @@ void fp_notify_texture_bind_tex(GLuint texture) {
             fp_texfmt_resolve_full(texture, NULL, &w, &h);
             fp_bound_texture1_color_tex = (w == 1 && h == 1);
         }
+    }
+}
+
+// 纹理被删除：若恰好是固定管线缓存的 unit0/unit1 绑定，标记失效，
+// 下次绘制前向驱动刷新一次（删除当前绑定纹理会隐式解绑）。
+void fp_notify_texture_delete(GLuint texture) {
+    if(!texture) return;
+    if(texture == fp_bound_texture || texture == fp_bound_texture1) {
+        fp_bound_texture_valid = false;
     }
 }
 
@@ -2645,10 +2653,13 @@ static void fp_set_default_uniforms(void) {
 bool fp_bind_default_program(void) {
     fp_ensure_program();
     if(!fp_program) return false;
-    fp_refresh_bound_texture();
+    // unit0 绑定由 glBindTexture 包装器 CPU 维护；只有缓存失效（上下文重建、
+    // 防御性入口）才向驱动查询，避免每个 draw 2 次同步 glGetIntegerv。
+    if(!fp_bound_texture_valid) fp_refresh_bound_texture();
     es3_functions.glUseProgram(fp_program);
     if(current_context) current_context->program = fp_program;
-    fp_set_default_uniforms();
+    // uniforms 由紧随其后的 fp_prepare_client_arrays() 在 attribute 状态确定后
+    // 统一设置（uUseColor 依赖颜色数组启用情况），这里不再重复设置一遍。
 
     // 使用私有 VAO，避免污染应用绑定的 VAO 的 attribute 状态
     fp_saved_vao = fp_app_vao;
@@ -3927,7 +3938,8 @@ static bool fp_begin_dl_replay(void) {
     dl_saved_program = current_context ? (GLint)current_context->program : 0;
 
     // 固定管线只消费 unit0 的纹理；先记录应用的活动单元与 unit0 绑定
-    fp_refresh_bound_texture();
+    // （CPU 跟踪，避免每个 glCallList 都向驱动做 2 次同步查询）
+    if(!fp_bound_texture_valid) fp_refresh_bound_texture();
     if(ltw_tex_trace &&
        (!fp_texture_enabled[0] ||
         (current_context && current_context->program != 0))) {

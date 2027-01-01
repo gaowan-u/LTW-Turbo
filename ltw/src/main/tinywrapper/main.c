@@ -1077,10 +1077,12 @@ void glDepthRange(GLdouble nearVal,
 void glDeleteTextures(GLsizei n, const GLuint *textures) {
     if(!current_context) return;
     if(!textures) return;
+    fp_flush_immediate_batch();
     es3_functions.glDeleteTextures(n, textures);
     for(int i = 0; i < n; i++) {
         void* tracker = unordered_map_remove(current_context->texture_swztrack_map, (void*)textures[i]);
         if(tracker) mempool_free(current_context->swizzle_track_pool, tracker);
+        fp_notify_texture_delete(textures[i]);
     }
 }
 

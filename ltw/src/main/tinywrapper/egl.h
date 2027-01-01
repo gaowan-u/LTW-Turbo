@@ -110,6 +110,8 @@ typedef struct {
     basevertex_renderer_t basevertex;   //基顶点渲染器
     GLuint multidraw_element_buffer;    //多重绘制元素缓冲区对象
     GLuint quads_scratch_buffer;        //QUADS转换用的临时索引缓冲区
+    GLuint quads_pattern_buffer;        //QUADS 客户端数组展开索引的常驻模式缓冲（0 基，前缀复用）
+    GLsizei quads_pattern_quads;        //模式缓冲容量（quad 数）
     framebuffer_copier_t framebuffer_copier;    //帧缓冲复制器
     unordered_map* shader_map;  //着色器映射表
     unordered_map* program_map; //程序映射表
