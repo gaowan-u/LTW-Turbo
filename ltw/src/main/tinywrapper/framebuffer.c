@@ -15,6 +15,7 @@
 #include "egl.h"
 #include "mempool.h"
 #include "debug.h"
+#include "fixed_pipeline.h"
 #include <string.h>
 
 static framebuffer_t* get_framebuffer(GLenum target) {
@@ -81,8 +82,17 @@ static int get_attachment_idx(GLenum attachment) {
         attachment == GL_DEPTH_STENCIL_ATTACHMENT ||
         attachment == GL_NONE) return -1;
     GLuint idx = attachment - GL_COLOR_ATTACHMENT0;
-    if(idx >= (GLuint)current_context->max_drawbuffers) return -1;
+    GLuint limit = (GLuint)current_context->max_drawbuffers;
+    if(limit > MAX_FBTARGETS) limit = MAX_FBTARGETS;
+    if(idx >= limit) return -1;
     return (int)idx;
+}
+
+static int framebuffer_slot_count(void) {
+    int count = current_context ? current_context->max_drawbuffers : 1;
+    if(count < 1) count = 1;
+    if(count > MAX_DRAWBUFFERS) count = MAX_DRAWBUFFERS;
+    return count;
 }
 
 static GLenum map_attachment(framebuffer_t* framebuffer, GLenum attachment) {
@@ -94,23 +104,15 @@ static GLenum map_attachment(framebuffer_t* framebuffer, GLenum attachment) {
     return GL_NONE;
 }
 
-void rebind_framebuffer(GLenum target, framebuffer_t *framebuffer, GLenum virt_attachment) {
-    int virt_index = get_attachment_idx(virt_attachment);
-    if(virt_index == -1) return;
-    GLenum phys_attachment = map_attachment(framebuffer, virt_attachment);
-    if(phys_attachment == GL_NONE) return;
-
-    // 检查物理帧缓冲是否已经绑定了正确的对象，避免重复GL调用
-    if(framebuffer->phys_drawbuffers[virt_index] == phys_attachment) {
-        return;
-    }
-
+static void attach_color_to_physical(GLenum target, framebuffer_t* framebuffer,
+                                     int virt_index, GLenum phys_attachment) {
     switch (framebuffer->color_targets[virt_index]) {
         case GL_NONE:
             es3_functions.glFramebufferRenderbuffer(target, phys_attachment, GL_RENDERBUFFER, 0);
             break;
         case GL_RENDERBUFFER:
-            es3_functions.glFramebufferRenderbuffer(target, phys_attachment, GL_RENDERBUFFER, framebuffer->color_objects[virt_index]);
+            es3_functions.glFramebufferRenderbuffer(target, phys_attachment, GL_RENDERBUFFER,
+                                                     framebuffer->color_objects[virt_index]);
             break;
         case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER:
             es3_functions.glFramebufferTextureLayer(target, phys_attachment,
@@ -125,47 +127,68 @@ void rebind_framebuffer(GLenum target, framebuffer_t *framebuffer, GLenum virt_a
                                                  framebuffer->color_levels[virt_index]);
             break;
     }
-    // 更新缓存
-    framebuffer->phys_drawbuffers[virt_index] = phys_attachment;
+}
+
+static void framebuffer_detach_color(framebuffer_t* framebuffer, int index) {
+    framebuffer->color_targets[index] = GL_NONE;
+    framebuffer->color_objects[index] = 0;
+    framebuffer->color_levels[index] = 0;
+    framebuffer->color_layers[index] = 0;
+}
+
+void rebind_framebuffer(GLenum target, framebuffer_t *framebuffer, GLenum virt_attachment) {
+    int virt_index = get_attachment_idx(virt_attachment);
+    if(virt_index < 0) return;
+    // 必须按当前颜色附件状态重新下发；旧实现只比较虚拟槽位到物理槽位的映射，
+    // 会吞掉同一附件的换纹理、解绑、renderbuffer/layer 变更。
+    for(GLsizei i = 0; i < framebuffer->nbuffers; i++) {
+        if(framebuffer->virt_drawbuffers[i] != virt_attachment) continue;
+        attach_color_to_physical(target, framebuffer, virt_index, GL_COLOR_ATTACHMENT0 + i);
+    }
 }
 
 void glClearBufferiv( 	GLenum buffer,
                          GLint drawBuffer,
                          const GLint * value) {
+    fp_flush_immediate_batch();
     framebuffer_t *framebuffer = get_framebuffer(GL_DRAW_FRAMEBUFFER);
     if(framebuffer && buffer == GL_COLOR) {
         GLenum attachment = map_attachment(framebuffer, GL_COLOR_ATTACHMENT0 + drawBuffer);
         drawBuffer = attachment - GL_COLOR_ATTACHMENT0;
     }
-    GLTRACE_CALL(glClearBufferiv, es3_functions.glClearBufferiv(buffer, drawBuffer, value));
+    es3_functions.glClearBufferiv(buffer, drawBuffer, value);
 }
 
 void glClearBufferuiv( 	GLenum buffer,
                           GLint drawBuffer,
                           const GLuint * value) {
+    fp_flush_immediate_batch();
     framebuffer_t *framebuffer = get_framebuffer(GL_DRAW_FRAMEBUFFER);
     if(framebuffer && buffer == GL_COLOR) {
         GLenum attachment = map_attachment(framebuffer, GL_COLOR_ATTACHMENT0 + drawBuffer);
         drawBuffer = attachment - GL_COLOR_ATTACHMENT0;
     }
-    GLTRACE_CALL(glClearBufferuiv, es3_functions.glClearBufferuiv(buffer, drawBuffer, value));
+    es3_functions.glClearBufferuiv(buffer, drawBuffer, value);
 }
 
 void glClearBufferfv( 	GLenum buffer,
                          GLint drawBuffer,
                          const GLfloat * value) {
+    fp_flush_immediate_batch();
     framebuffer_t *framebuffer = get_framebuffer(GL_DRAW_FRAMEBUFFER);
     if(framebuffer && buffer == GL_COLOR) {
         GLenum attachment = map_attachment(framebuffer, GL_COLOR_ATTACHMENT0 + drawBuffer);
         drawBuffer = attachment - GL_COLOR_ATTACHMENT0;
     }
-    GLTRACE_CALL(glClearBufferfv, es3_functions.glClearBufferfv(buffer, drawBuffer, value));
+    es3_functions.glClearBufferfv(buffer, drawBuffer, value);
 }
 
 void glDrawBuffers(GLsizei n, const GLenum* buffers) {
     if(!current_context) return;
-    if(n > MAX_DRAWBUFFERS) {
-        LTW_ERROR_PRINTF("LTW: glDrawBuffers n=%d exceeds MAX_DRAWBUFFERS=%d", n, MAX_DRAWBUFFERS);
+    fp_flush_immediate_batch();
+    int slot_count = framebuffer_slot_count();
+    if(n < 0 || n > MAX_DRAWBUFFERS || n > slot_count || (n > 0 && !buffers)) {
+        LTW_ERROR_PRINTF("LTW: invalid glDrawBuffers n=%d max=%d", n, slot_count);
         return;
     }
     framebuffer_t *framebuffer = get_framebuffer(GL_DRAW_FRAMEBUFFER);
@@ -174,15 +197,26 @@ void glDrawBuffers(GLsizei n, const GLenum* buffers) {
         return;
     }
     framebuffer->nbuffers = n;
-    memcpy(framebuffer->virt_drawbuffers, buffers, n * sizeof(GLenum));
-    GLenum phys_drawbuffers[MAX_DRAWBUFFERS];
+    memset(framebuffer->virt_drawbuffers, 0, sizeof(framebuffer->virt_drawbuffers));
+    if(n > 0) memcpy(framebuffer->virt_drawbuffers, buffers, (size_t)n * sizeof(GLenum));
+    GLenum phys_drawbuffers[MAX_DRAWBUFFERS] = {GL_NONE};
+    // 物理槽位映射可能因 drawbuffer 重排/缩小而变化，先清掉旧颜色附件，
+    // 再按新映射重新挂接，避免旧槽位残留导致 FBO 误判完整。
+    for(int i = 0; i < slot_count; i++) {
+        es3_functions.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER,
+                                                GL_COLOR_ATTACHMENT0 + i,
+                                                GL_RENDERBUFFER, 0);
+    }
     for(GLsizei i = 0; i < n; i++) {
         GLenum buffer = buffers[i];
+        if(buffer == GL_NONE) {
+            phys_drawbuffers[i] = GL_NONE;
+            continue;
+        }
         rebind_framebuffer(GL_DRAW_FRAMEBUFFER, framebuffer, buffer);
-        if(buffer != GL_NONE) phys_drawbuffers[i] = GL_COLOR_ATTACHMENT0+i;
-        else phys_drawbuffers[i] = GL_NONE;
+        phys_drawbuffers[i] = GL_COLOR_ATTACHMENT0 + i;
     }
-    GLTRACE_CALL(glDrawBuffers, es3_functions.glDrawBuffers(n, phys_drawbuffers));
+    es3_functions.glDrawBuffers(n, phys_drawbuffers);
 }
 
 void glDrawBuffer(GLenum buffer) {
@@ -194,10 +228,12 @@ GLenum glCheckFramebufferStatus( 	GLenum target) {
     GLenum framebuffer_status = es3_functions.glCheckFramebufferStatus(target);
     if(framebuffer_status == GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT) {
         framebuffer_t *framebuffer = get_framebuffer(target);
+        if(!framebuffer) return framebuffer_status;
         for(GLint i = 0; i < MAX_FBTARGETS; i++) {
             // At least one color target found, means we just optimized out all color targets on the physical device
             // This will come back to normal after a call to `glDrawBuffers` if only the secondary buffers are in use.
-            if(framebuffer->color_targets[i] != GL_NONE || framebuffer->color_objects[i] != 0) return GL_FRAMEBUFFER_COMPLETE;
+            if(framebuffer->color_targets[i] != GL_NONE &&
+               framebuffer->color_objects[i] != 0) return GL_FRAMEBUFFER_COMPLETE;
         }
         return GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
     }
@@ -211,19 +247,19 @@ void glFramebufferTexture2D( 	GLenum target,
                                 GLint level) {
     if(!current_context) return;
     framebuffer_t *framebuffer = get_framebuffer(target);
-    GLuint attachment_idx = get_attachment_idx(attachment);
-    if(!framebuffer || attachment_idx == -1) {
+    int attachment_idx = get_attachment_idx(attachment);
+    if(!framebuffer || attachment_idx < 0) {
         es3_functions.glFramebufferTexture2D(target, attachment, textarget, texture, level);
         return;
     }
     if(texture == 0) {
-        framebuffer->color_targets[attachment_idx] = GL_NONE;
-        goto rebind;
+        framebuffer_detach_color(framebuffer, attachment_idx);
+    } else {
+        framebuffer->color_targets[attachment_idx] = textarget;
+        framebuffer->color_objects[attachment_idx] = texture;
+        framebuffer->color_levels[attachment_idx] = level;
+        framebuffer->color_layers[attachment_idx] = 0;
     }
-    framebuffer->color_targets[attachment_idx] = textarget;
-    framebuffer->color_objects[attachment_idx] = texture;
-    framebuffer->color_levels[attachment_idx] = level;
-    rebind:
     rebind_framebuffer(target, framebuffer, attachment);
 }
 
@@ -233,21 +269,20 @@ void glFramebufferTextureLayer( 	GLenum target,
                                 GLint level, GLint layer) {
     if(!current_context) return;
     framebuffer_t *framebuffer = get_framebuffer(target);
-    GLuint attachment_idx = get_attachment_idx(attachment);
-    if(!framebuffer || attachment_idx == -1) {
+    int attachment_idx = get_attachment_idx(attachment);
+    if(!framebuffer || attachment_idx < 0) {
         es3_functions.glFramebufferTextureLayer(target, attachment, texture, level, layer);
         return;
     }
     if(texture == 0) {
-        framebuffer->color_targets[attachment_idx] = GL_NONE;
-        goto rebind;
+        framebuffer_detach_color(framebuffer, attachment_idx);
+    } else {
+        // I know that this is not a real target, we just need something to put there for the if conditions
+        framebuffer->color_targets[attachment_idx] = GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER;
+        framebuffer->color_objects[attachment_idx] = texture;
+        framebuffer->color_levels[attachment_idx] = level;
+        framebuffer->color_layers[attachment_idx] = layer;
     }
-    // I know that this is not a real target, we just need something to put there for the if conditions
-    framebuffer->color_targets[attachment_idx] = GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER;
-    framebuffer->color_objects[attachment_idx] = texture;
-    framebuffer->color_levels[attachment_idx] = level;
-    framebuffer->color_layers[attachment_idx] = layer;
-    rebind:
     rebind_framebuffer(target, framebuffer, attachment);
 }
 
@@ -257,18 +292,19 @@ void glFramebufferRenderbuffer( 	GLenum target,
                                    GLuint renderbuffer) {
     if(!current_context) return;
     framebuffer_t *framebuffer = get_framebuffer(target);
-    GLuint attachment_idx = get_attachment_idx(attachment);
-    if(!framebuffer || attachment_idx == -1) {
+    int attachment_idx = get_attachment_idx(attachment);
+    if(!framebuffer || attachment_idx < 0) {
         es3_functions.glFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer);
         return;
     }
     if(renderbuffer == 0) {
-        framebuffer->color_targets[attachment_idx] = GL_NONE;
-        goto rebind;
+        framebuffer_detach_color(framebuffer, attachment_idx);
+    } else {
+        framebuffer->color_targets[attachment_idx] = renderbuffertarget;
+        framebuffer->color_objects[attachment_idx] = renderbuffer;
+        framebuffer->color_levels[attachment_idx] = 0;
+        framebuffer->color_layers[attachment_idx] = 0;
     }
-    framebuffer->color_targets[attachment_idx] = renderbuffertarget;
-    framebuffer->color_objects[attachment_idx] = renderbuffer;
-    rebind:
     rebind_framebuffer(target, framebuffer, attachment);
 }
 
@@ -277,10 +313,10 @@ void glGetFramebufferAttachmentParameteriv(GLenum target,
                                            GLenum attachment,
                                            GLenum pname,
                                            GLint *params) {
-    if(!current_context) return;
+    if(!current_context || !params) return;
     framebuffer_t *framebuffer = get_framebuffer(target);
-    GLuint attachment_idx = get_attachment_idx(attachment);
-    if(!framebuffer || attachment_idx == -1) {
+    int attachment_idx = get_attachment_idx(attachment);
+    if(!framebuffer || attachment_idx < 0) {
         es3_functions.glGetFramebufferAttachmentParameteriv(target, attachment, pname, params);
         return;
     }
@@ -366,7 +402,8 @@ void glDeleteFramebuffers(GLsizei n, const GLuint* framebuffers) {
 
 void glBindFramebuffer(GLenum target, GLuint framebuffer) {
     if(!current_context) return;
-    GLTRACE_CALL(glBindFramebuffer, es3_functions.glBindFramebuffer(target, framebuffer));
+    fp_flush_immediate_batch();
+    es3_functions.glBindFramebuffer(target, framebuffer);
     switch (target) {
         case GL_FRAMEBUFFER:
             current_context->read_framebuffer = current_context->draw_framebuffer = framebuffer;

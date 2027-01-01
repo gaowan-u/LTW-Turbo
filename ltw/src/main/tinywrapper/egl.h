@@ -46,7 +46,6 @@ typedef struct {
     GLuint color_levels[MAX_FBTARGETS];
     GLuint color_layers[MAX_FBTARGETS];
     GLenum virt_drawbuffers[MAX_DRAWBUFFERS];
-    GLenum phys_drawbuffers[MAX_DRAWBUFFERS];
     GLsizei nbuffers;
 } framebuffer_t;
 
@@ -66,10 +65,14 @@ typedef struct {
     GLboolean goofy_byte_order;
     GLboolean upload_bgra;
     GLboolean has_pending_update;  // 是否有待处理的更新
+    GLboolean app_swizzle_set;     // 应用是否显式设置过 swizzle
     GLenum texture_target;         // 纹理目标类型（GL_TEXTURE_2D, GL_TEXTURE_CUBE_MAP等）
 } texture_swizzle_track_t;
 
 typedef struct {
+    GLint in_internalformat;
+    GLenum in_type;
+    GLenum in_format;
     GLint internalformat;
     GLenum type;
     GLenum format;
@@ -85,11 +88,18 @@ typedef struct mempool mempool_t;
 typedef struct {
     GLenum shader_type;
     GLchar* source;
+    bool compat;   // 源码使用 GLSL 1.20 固定管线内建（gl_Vertex 等），已重写
+    bool delete_pending; // glDeleteShader 时仍被 program 引用，延迟到 detach 后真正删除
 } shader_info_t;
 
 typedef struct {
     GLuint frag_shader;
+    GLuint vert_shader;
+    bool compat;   // 程序由兼容着色器链接，绘制前需喂固定管线 attribute/uniform
     GLchar* colorbindings[MAX_DRAWBUFFERS];
+    GLuint* attached_shaders;
+    size_t attached_count;
+    size_t attached_capacity;
 } program_info_t;
 
 typedef struct {
@@ -101,6 +111,8 @@ typedef struct {
     basevertex_renderer_t basevertex;   //基顶点渲染器
     GLuint multidraw_element_buffer;    //多重绘制元素缓冲区对象
     GLuint quads_scratch_buffer;        //QUADS转换用的临时索引缓冲区
+    GLuint quads_pattern_buffer;        //QUADS 客户端数组展开索引的常驻模式缓冲（0 基，前缀复用）
+    GLsizei quads_pattern_quads;        //模式缓冲容量（quad 数）
     framebuffer_copier_t framebuffer_copier;    //帧缓冲复制器
     unordered_map* shader_map;  //着色器映射表
     unordered_map* program_map; //程序映射表

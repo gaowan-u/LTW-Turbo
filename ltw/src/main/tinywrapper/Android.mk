@@ -414,8 +414,8 @@ LOCAL_SRC_FILES := \
     swizzle.c \
     license_notice.c \
     env.c \
+    ltw_config.c \
     mempool.c \
-    vgpu_shaderconv/shaderconv.c \
     unordered_map/unordered_map.c \
     unordered_map/int_hash.c
 LOCAL_STATIC_LIBRARIES := glsl_optimizer

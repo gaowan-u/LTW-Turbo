@@ -19,6 +19,9 @@
 //#include <GL/glext.h>
 
 #define GL_TEXTURE_SWIZZLE_RGBA 0x8E46
+#ifndef GL_INTENSITY
+#define GL_INTENSITY 0x8049
+#endif
 
 static void swizzle_process_bgra(GLenum* swizzle) {
     GLenum red_src = swizzle[0];
@@ -36,8 +39,23 @@ static void swizzle_process_endianness(GLenum* swizzle) {
     swizzle[3] = orig_swizzle[0];
 }
 
+static GLenum swizzle_normalize_target(GLenum target) {
+    switch(target) {
+        case GL_TEXTURE_CUBE_MAP_POSITIVE_X:
+        case GL_TEXTURE_CUBE_MAP_NEGATIVE_X:
+        case GL_TEXTURE_CUBE_MAP_POSITIVE_Y:
+        case GL_TEXTURE_CUBE_MAP_NEGATIVE_Y:
+        case GL_TEXTURE_CUBE_MAP_POSITIVE_Z:
+        case GL_TEXTURE_CUBE_MAP_NEGATIVE_Z:
+            return GL_TEXTURE_CUBE_MAP;
+        default:
+            return target;
+    }
+}
+
 static texture_swizzle_track_t* get_swizzle_track(GLenum target) {
     GLint texture;
+    target = swizzle_normalize_target(target);
     GLenum getter = get_textarget_query_param(target);
     if(getter == 0) return NULL;
     current_context->fast_gl.glGetIntegerv(getter, &texture);
@@ -69,36 +87,39 @@ static texture_swizzle_track_t* get_swizzle_track(GLenum target) {
         track->goofy_byte_order = GL_FALSE;
         track->upload_bgra = GL_FALSE;
         track->has_pending_update = GL_FALSE;
+        track->app_swizzle_set = GL_FALSE;
         track->texture_target = target;
         unordered_map_put(current_context->texture_swztrack_map, (void*)texture, track);
     }
     return track;
 }
 
-// 把纹理的 swizzle 强制复位成默认 R/G/B/A，并清掉 BGRA/字节序补偿标记。
+static void apply_swizzles(GLenum target, texture_swizzle_track_t* track);
+
+// 把纹理的 swizzle 恢复成应用设置的原值，并清掉 BGRA/字节序补偿标记。
 // 当 LTW 选择在 CPU 侧完成 BGRA->RGBA 转换时调用，避免驱动侧 swizzle
-// 状态（部分驱动查询/设置行为异常）二次影响字形纹理采样。
+// 状态（部分驱动查询/设置行为异常）二次影响字形纹理采样；应用自己
+// 设置过的 swizzle 不能被重置成默认 RGBA。
 INTERNAL void swizzle_reset_texture(GLenum target) {
     if(!current_context) return;
     texture_swizzle_track_t* track = get_swizzle_track(target);
     if(!track) return;
 
-    track->original_swizzle[0] = GL_RED;
-    track->original_swizzle[1] = GL_GREEN;
-    track->original_swizzle[2] = GL_BLUE;
-    track->original_swizzle[3] = GL_ALPHA;
+    // 应用没显式设过 swizzle 时强制回默认 RGBA：部分驱动查询返回值不可靠，
+    // CPU 侧 BGRA->RGBA 转换后不能把异常 swizzle 再套到字形纹理上。
+    if(!track->app_swizzle_set) {
+        track->original_swizzle[0] = GL_RED;
+        track->original_swizzle[1] = GL_GREEN;
+        track->original_swizzle[2] = GL_BLUE;
+        track->original_swizzle[3] = GL_ALPHA;
+    }
     track->goofy_byte_order = GL_FALSE;
     track->upload_bgra = GL_FALSE;
-    memcpy(track->applied_swizzle, track->original_swizzle, sizeof(track->applied_swizzle));
-    memcpy(track->pending_swizzle, track->original_swizzle, sizeof(track->pending_swizzle));
-
-    es3_functions.glTexParameteri(target, GL_TEXTURE_SWIZZLE_R, GL_RED);
-    es3_functions.glTexParameteri(target, GL_TEXTURE_SWIZZLE_G, GL_GREEN);
-    es3_functions.glTexParameteri(target, GL_TEXTURE_SWIZZLE_B, GL_BLUE);
-    es3_functions.glTexParameteri(target, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
+    apply_swizzles(target, track);
 }
 
 static void apply_swizzles(GLenum target, texture_swizzle_track_t* track) {
+    target = swizzle_normalize_target(target);
     GLenum new_swizzle[4];
     memcpy(new_swizzle, track->original_swizzle, 4 * sizeof(GLenum));
     if(track->goofy_byte_order) swizzle_process_endianness(new_swizzle);
@@ -111,29 +132,32 @@ static void apply_swizzles(GLenum target, texture_swizzle_track_t* track) {
 
     // 批量更新模式：只标记为待更新，不立即应用
     if(current_context->swizzle_batch_mode) {
-        memcpy(track->pending_swizzle, new_swizzle, 4 * sizeof(GLenum));
-        track->has_pending_update = GL_TRUE;
-
-        // 获取纹理ID并添加到待更新列表
-        GLint texture;
+        // 获取纹理ID并添加到待更新列表；列表已满或拿不到纹理时立即应用，
+        // 避免超过 64 个 tracked 纹理时静默丢失 swizzle 更新。
+        GLint texture = 0;
         GLenum getter = get_textarget_query_param(target);
         if(getter != 0) {
             current_context->fast_gl.glGetIntegerv(getter, &texture);
-            if(texture != 0 && current_context->pending_swizzle_count < 64) {
-                // 检查是否已经在列表中
-                bool already_pending = false;
-                for(int i = 0; i < current_context->pending_swizzle_count; i++) {
-                    if(current_context->pending_swizzle_textures[i] == (GLuint)texture) {
-                        already_pending = true;
-                        break;
-                    }
-                }
-                if(!already_pending) {
-                    current_context->pending_swizzle_textures[current_context->pending_swizzle_count++] = (GLuint)texture;
+        }
+        int pending_slot = -1;
+        if(texture != 0) {
+            for(int i = 0; i < current_context->pending_swizzle_count; i++) {
+                if(current_context->pending_swizzle_textures[i] == (GLuint)texture) {
+                    pending_slot = i;
+                    break;
                 }
             }
         }
-        return;
+        if(texture != 0 &&
+           (pending_slot >= 0 || current_context->pending_swizzle_count < 64)) {
+            memcpy(track->pending_swizzle, new_swizzle, 4 * sizeof(GLenum));
+            track->has_pending_update = GL_TRUE;
+            if(pending_slot < 0) {
+                current_context->pending_swizzle_textures[current_context->pending_swizzle_count++] =
+                    (GLuint)texture;
+            }
+            return;
+        }
     }
 
     // 立即更新模式：直接应用
@@ -157,7 +181,7 @@ INTERNAL void swizzle_process_upload(GLenum target, GLenum* format, GLenum* type
     // 已把 internalformat 映射为 GL_R8），这里必须同步转换 SubImage。
     if((*format) == GL_ALPHA) {
         *format = GL_RED;
-    } else if((*format) == GL_LUMINANCE) {
+    } else if((*format) == GL_LUMINANCE || (*format) == GL_INTENSITY) {
         *format = GL_RED;
     } else if((*format) == GL_LUMINANCE_ALPHA) {
         *format = GL_RG;
@@ -192,6 +216,7 @@ INTERNAL void swizzle_process_swizzle_param(GLenum target, GLenum swizzle_param,
     }
     texture_swizzle_track_t* track = get_swizzle_track(target);
     if(track == NULL) return;
+    track->app_swizzle_set = GL_TRUE;
     switch(swizzle_param) {
         case GL_TEXTURE_SWIZZLE_R:
         case GL_TEXTURE_SWIZZLE_G:
@@ -218,12 +243,35 @@ INTERNAL void swizzle_begin_batch_update(void) {
 INTERNAL void swizzle_end_batch_update(void) {
     if(!current_context || !current_context->swizzle_batch_mode) return;
 
+    // 逐个纹理应用前先保存各纹理目标在原活动单元上的绑定，结束后恢复，
+    // 避免批量更新把调用方的纹理绑定改掉。
+    GLenum saved_targets[16];
+    GLint saved_bindings[16];
+    int saved_count = 0;
+
     // 应用所有待处理的更新
     for(int i = 0; i < current_context->pending_swizzle_count; i++) {
         GLuint texture = current_context->pending_swizzle_textures[i];
         texture_swizzle_track_t* track = unordered_map_get(current_context->texture_swztrack_map, (void*)texture);
         if(track && track->has_pending_update) {
             GLenum target = track->texture_target;
+            bool saved = false;
+            for(int s = 0; s < saved_count; s++) {
+                if(saved_targets[s] == target) {
+                    saved = true;
+                    break;
+                }
+            }
+            if(!saved && saved_count < 16) {
+                GLenum getter = get_textarget_query_param(target);
+                if(getter != 0) {
+                    GLint binding = 0;
+                    current_context->fast_gl.glGetIntegerv(getter, &binding);
+                    saved_targets[saved_count] = target;
+                    saved_bindings[saved_count] = binding;
+                    saved_count++;
+                }
+            }
 
             memcpy(track->applied_swizzle, track->pending_swizzle, 4 * sizeof(GLenum));
             current_context->fast_gl.glBindTexture(target, texture);
@@ -233,6 +281,10 @@ INTERNAL void swizzle_end_batch_update(void) {
             current_context->fast_gl.glTexParameteri(target, GL_TEXTURE_SWIZZLE_A, track->pending_swizzle[3]);
             track->has_pending_update = GL_FALSE;
         }
+    }
+
+    for(int s = 0; s < saved_count; s++) {
+        current_context->fast_gl.glBindTexture(saved_targets[s], (GLuint)saved_bindings[s]);
     }
 
     // 退出批量更新模式

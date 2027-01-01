@@ -44,6 +44,7 @@ const Store = {
     }else{
       try{ localStorage.setItem('ltw.'+k,val); }catch(e){}
     }
+    if(window.Capacitor?.Plugins?.Filesystem) scheduleSharedConfig();
   },
   async clear(){
     prefCache={};
@@ -58,9 +59,74 @@ const Store = {
     }
   }
 };
+
+// ---- 共享配置桥接（应用写文件，LTW 渲染库自己读）----
+const SHARED_CONFIG_PATH='LTW-Turbo/config.json';
+let sharedConfigTimer=null;
+let sharedConfigPrompted=false;
+
+function scheduleSharedConfig(){
+  clearTimeout(sharedConfigTimer);
+  sharedConfigTimer=setTimeout(()=>syncSharedConfig(false),300);
+}
+
+function buildSharedConfig(){
+  const data={};
+  SETTINGS.flatMap(g=>g.items).forEach(it=>{
+    if(!it.key||!CONFIG_RULES[it.key]) return;
+    data[it.key]=Store.get(it.key,it.def);
+  });
+  data.plan=Store.get('plan',0);
+  return data;
+}
+
+async function ensureAllFilesAccess(silent){
+  const A=window.Capacitor?.Plugins?.AllFilesAccess;
+  const FS=window.Capacitor?.Plugins?.Filesystem;
+  if(!FS) return true;
+  if(A){
+    try{
+      const {granted}=await A.isGranted();
+      if(granted) return true;
+    }catch(e){}
+  }
+  if(!silent&&!sharedConfigPrompted){
+    sharedConfigPrompted=true;
+    if(A){
+      showDialog('需要“所有文件访问”权限',
+        'LTW 需要写入共享目录 /sdcard/LTW-Turbo/config.json，渲染库启动时才能读到渲染开关。请授权后返回。',
+        '去授权',()=>A.openSettings());
+    }else{
+      showDialog('需要“所有文件访问”权限',
+        '检测不到权限插件，请在系统设置里手动授予本应用“所有文件访问”权限，然后回到本页点“立即写入共享配置”。',
+        '知道了',()=>{});
+    }
+  }
+  return false;
+}
+
+async function syncSharedConfig(silent){
+  const FS=window.Capacitor?.Plugins?.Filesystem;
+  if(!FS) return;
+  if(!await ensureAllFilesAccess(silent)){
+    if(!silent) toast('请先授予“所有文件访问”权限');
+    return;
+  }
+  try{
+    await FS.writeFile({
+      path:SHARED_CONFIG_PATH,
+      data:JSON.stringify(buildSharedConfig()),
+      directory:'EXTERNAL_STORAGE',
+      recursive:true,
+      encoding:'utf8'
+    });
+  }catch(e){
+    if(!silent) toast('共享配置写入失败：'+e.message);
+  }
+}
 const ACCENTS=['#f08c2e','#2e7cf6','#34c77b','#8b5cf6'];
 const PLANS=['兼容','性能'];
-const VERSION='0.1.0-dev';
+const VERSION='1.0.3';
 let APP_VERSION=VERSION;
 async function loadVersion(){
   try{
@@ -70,6 +136,54 @@ async function loadVersion(){
       if(info&&info.version) APP_VERSION=info.version;
     }
   }catch(e){}
+}
+let BUILD_INFO=null;
+async function loadBuildInfo(){
+  try{
+    const P=window.Capacitor?.Plugins?.BuildInfo;
+    if(P){
+      const info=await P.getInfo();
+      if(info) BUILD_INFO=info;
+    }
+  }catch(e){}
+  if(BUILD_INFO&&BUILD_INFO.versionName) APP_VERSION=BUILD_INFO.versionName;
+}
+function versionText(){
+  if(BUILD_INFO&&BUILD_INFO.versionName){
+    return BUILD_INFO.versionName+(BUILD_INFO.versionCode?' ('+BUILD_INFO.versionCode+')':'');
+  }
+  return APP_VERSION;
+}
+function buildTypeText(){
+  if(!BUILD_INFO) return '未知';
+  const type=String(BUILD_INFO.buildType||'').toLowerCase();
+  const dbg=!!BUILD_INFO.debuggable||type==='debug';
+  if(dbg) return 'Debug（测试构建）';
+  if(type==='release') return 'Release（正式构建）';
+  return BUILD_INFO.buildType||'未知';
+}
+function channelText(){
+  const v=(BUILD_INFO&&BUILD_INFO.versionName)||APP_VERSION||'';
+  return /(alpha|beta|preview|rc)/i.test(v)?'预览版':'正式版';
+}
+function formatBuildTime(s){
+  if(!s) return '本地构建';
+  const d=new Date(s);
+  if(isNaN(d.getTime())) return String(s);
+  const pad=n=>String(n).padStart(2,'0');
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function buildInfoRows(){
+  const info=BUILD_INFO||{};
+  const commit=info.commit&&info.commit!=='local'?String(info.commit).slice(0,7):'本地构建';
+  const ci=info.ciRun?'#'+info.ciRun:'本地构建';
+  return [
+    {label:'构建类型',value:buildTypeText()},
+    {label:'版本渠道',value:channelText()},
+    {label:'提交',value:commit},
+    {label:'构建时间',value:formatBuildTime(info.buildTime)},
+    {label:'CI 构建',value:ci}
+  ];
 }
 const LOGO='<svg viewBox="0 0 100 100"><path d="M45 27 L67 45 L86 79 L14 79 Z" fill="var(--accent)" stroke="var(--accent)" stroke-width="10" stroke-linejoin="round"/><path d="M55 12 L68 23 L52 27 Z" fill="var(--accent)" stroke="var(--accent)" stroke-width="8" stroke-linejoin="round"/></svg>';
 const ARROW='<svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>';
@@ -82,7 +196,9 @@ const SETTINGS=[
   {type:'select',key:'theme',label:'主题模式',options:['跟随系统','浅色','深色'],def:0},
   {type:'accent',key:'accent',label:'强调色'}]},
  {title:'渲染',items:[
-  {type:'select',key:'backend',label:'渲染后端',options:['GLES','Vulkan'],def:0,disable:[1]}]},
+  {type:'select',key:'backend',label:'渲染后端',options:['GLES','Vulkan'],def:0,disable:[1]},
+  {type:'switch',key:'dlMerge',label:'显示列表整表合并',def:true},
+  {type:'action',key:'sharedConfig',label:'立即写入共享配置',status:'lab'}]},
  {title:'缓存',items:[
   {type:'slider',key:'cache',label:'着色器缓存大小',min:64,max:1024,step:64,def:512,unit:' MiB',status:'off'},
   {type:'switch',key:'preheat',label:'缓存预热',def:false,status:'plan'}]},
@@ -100,6 +216,7 @@ const CONFIG_RULES={
   backend:{t:'int',min:0,max:1},
   cache:{t:'int',min:64,max:1024},
   preheat:{t:'bool'},
+  dlMerge:{t:'bool'},
   plan:{t:'int',min:0,max:1},
   backDirect:{t:'bool'}
 };
@@ -131,8 +248,53 @@ const INFO=[
 
 const el=h=>{const t=document.createElement('template');t.innerHTML=h.trim();return t.content.firstChild};
 const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let current='home'; const stack=[];
 let menuRow=null;
+let NPU_INFO=null, NPU_STATE='loading';
+
+function npuSummary(){
+  if(NPU_STATE==='loading') return '检测中…';
+  if(NPU_STATE==='error'||!NPU_INFO) return '不可用';
+  return NPU_INFO.summary||(NPU_INFO.hasNpu?'已检测到':'未检测到');
+}
+function npuDetailRows(){
+  if(NPU_STATE==='loading') return [{label:'NPU',value:'检测中…'}];
+  if(NPU_STATE==='error'||!NPU_INFO) return [{label:'NPU',value:'不可用（未连接 Android 壳）'}];
+  const i=NPU_INFO;
+  const rows=[];
+  rows.push({label:'NPU',value:i.summary||'未检测到'});
+  rows.push({label:'检测状态',
+    value:i.confidence==='confirmed'?'已由 NNAPI 加速器确认'
+      :i.confidence==='inferred'?'按 SoC 型号推断（NNAPI 未暴露加速器）'
+      :'未发现 NPU 支持'});
+  rows.push({label:'SoC',value:([i.socManufacturer,i.socModel].filter(Boolean).join(' ')||i.hardware||'未知')});
+  const devs=Array.isArray(i.nnapiDevices)?i.nnapiDevices:[];
+  let devText='无可用设备';
+  if(devs.length){
+    devText=devs.map(d=>{
+      const extra=[d.type,d.version&&d.version!=='unknown'?'v'+d.version:'',d.featureLevel>=0?'FL '+d.featureLevel:'',d.extensions>=0?d.extensions+' 个扩展':''].filter(Boolean).join('，');
+      return '• '+d.name+(extra?'（'+extra+'）':'');
+    }).join('\n');
+  }else if(i.nnapiError){
+    devText='不可用：'+i.nnapiError;
+  }
+  rows.push({label:'NNAPI 设备',value:devText});
+  rows.push({label:'权限说明',value:'无需额外权限（仅读取系统公开的设备信息）'});
+  return rows;
+}
+async function loadNpuInfo(){
+  try{
+    const P=window.Capacitor?.Plugins?.NpuInfo;
+    if(!P) throw new Error('plugin unavailable');
+    NPU_INFO=await P.detect();
+    NPU_STATE='ready';
+  }catch(e){
+    NPU_STATE='error';
+  }
+  if(current==='home') renderHome();
+  renderInfo();
+}
 
 function applyAccent(c){ document.documentElement.style.setProperty('--accent',c); document.documentElement.style.setProperty('--accent-soft',c+'24'); }
 function applyTheme(i){ document.documentElement.dataset.theme=['auto','light','dark'][i]; }
@@ -199,7 +361,11 @@ function groupCard(title,items,lab){
       const idx=Store.get(it.key,it.def)<it.options.length?Store.get(it.key,it.def):it.def;
       openMenu(row,it.options,idx,i=>{ Store.set(it.key,i); row.querySelector('.sel').innerHTML=it.options[i]+ARROW; if(it.key==='theme') applyTheme(i); },it.disable||[]);
     };
-    if(it.type==='action') row.onclick=()=>{ if(it.key==='export') openExport(); else openImport(); };
+    if(it.type==='action') row.onclick=()=>{
+      if(it.key==='export') openExport();
+      else if(it.key==='import') openImport();
+      else if(it.key==='sharedConfig') syncSharedConfig(false);
+    };
     if(it.type==='accent'&&!dis) row.querySelectorAll('.swatch').forEach(b=>b.onclick=()=>{ applyAccent(b.dataset.c); Store.set('accent',b.dataset.c); row.querySelectorAll('.swatch').forEach(x=>x.classList.toggle('on',x===b)); });
     card.appendChild(row);
   });
@@ -257,7 +423,7 @@ function drawQR(text,canvas){
 let toastTimer=null;
 function toast(msg){
   const t=$('#toast'); t.textContent=msg; t.hidden=false;
-  clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.hidden=true,1800);
+  clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.hidden=true,3000);
 }
 function openExport(){
   const json=JSON.stringify(collectConfig(),null,2);
@@ -341,27 +507,50 @@ function renderSettings(){
   };
 }
 
+let homeBuilt=false;
+const viewScroll={home:0,settings:0,info:0};
+function updateHome(){
+  if(!homeBuilt) return;
+  const planIdx=Math.min(Math.max(Store.get('plan',0),0),PLANS.length-1);
+  $('#home-version').textContent=`${APP_VERSION} · 渲染器设置中心`;
+  $('#act-plan').textContent=`方案：${PLANS[planIdx]}`;
+  $('#home-npu').textContent=npuSummary();
+  $('#home-theme').textContent=['跟随系统','浅色','深色'][Store.get('theme',0)]||'跟随系统';
+  $('#home-accent').textContent=Store.get('accent',ACCENTS[0]);
+}
 function renderHome(){
-  $('#view-home').innerHTML=`
-   <div class="card hero">${LOGO}<h2>LTW-Turbo</h2><p>${APP_VERSION} · 渲染器设置中心</p></div>
-   <div class="actions"><button id="act-plan">方案：${PLANS[Math.min(Store.get('plan',0),PLANS.length-1)]}</button><button id="act-search">搜索</button><button id="act-lab">实验室</button></div>
-   <section class="card"><div class="card-title">状态概览</div>
-    <div class="row"><span class="label">外壳</span><span class="value">Capacitor</span></div>
-    <div class="row"><span class="label">主题</span><span class="value">${['跟随系统','浅色','深色'][Store.get('theme',0)]}</span></div>
-    <div class="row"><span class="label">强调色</span><span class="value">${Store.get('accent',ACCENTS[0])}</span></div>
-   </section>`;
-  $('#act-plan').onclick=()=>{ Store.set('plan',(Math.min(Store.get('plan',0),PLANS.length-1)+1)%PLANS.length); renderHome(); };
-  $('#act-search').onclick=()=>{ switchView('settings'); setTimeout(()=>$('#search').focus(),50); };
-  $('#act-lab').onclick=()=>{ switchView('settings'); setTimeout(()=>$('#lab-card')?.scrollIntoView({behavior:'smooth'}),50); };
+  if(!homeBuilt){
+    $('#view-home').innerHTML=`
+     <div class="card hero">${LOGO}<h2>LTW-Turbo</h2><p id="home-version"></p></div>
+     <div class="actions"><button id="act-plan"></button><button id="act-search">搜索</button><button id="act-lab">实验室</button></div>
+     <section class="card"><div class="card-title">状态概览</div>
+      <div class="row"><span class="label">外壳</span><span class="value">Capacitor</span></div>
+      <div class="row"><span class="label">NPU</span><span class="value" id="home-npu"></span></div>
+      <div class="row"><span class="label">主题</span><span class="value" id="home-theme"></span></div>
+      <div class="row"><span class="label">强调色</span><span class="value" id="home-accent"></span></div>
+     </section>`;
+    $('#act-plan').onclick=()=>{ Store.set('plan',(Math.min(Store.get('plan',0),PLANS.length-1)+1)%PLANS.length); updateHome(); };
+    $('#act-search').onclick=()=>{ switchView('settings'); setTimeout(()=>$('#search').focus(),50); };
+    $('#act-lab').onclick=()=>{ switchView('settings'); setTimeout(()=>$('#lab-card')?.scrollIntoView({behavior:'smooth'}),50); };
+    homeBuilt=true;
+  }
+  updateHome();
 }
 
 function renderInfo(){
-  const host=$('#view-info'); host.innerHTML='';
-  INFO.forEach(g=>{
-    const card=el(`<section class="card"><div class="card-title">${g.title}</div></section>`);
+  const host=$('#view-info');
+  const mainEl=document.querySelector('main');
+  const keepScroll=current==='info'?mainEl.scrollTop:null;
+  host.innerHTML='';
+  const groups=INFO.map(g=>({title:g.title,rows:g.rows.slice()}));
+  const appGroup=groups.find(g=>g.title==='应用');
+  if(appGroup) appGroup.rows.splice(1,0,...buildInfoRows());
+  groups.splice(1,0,{title:'设备与 NPU',rows:npuDetailRows()});
+  groups.forEach(g=>{
+    const card=el(`<section class="card"><div class="card-title">${esc(g.title)}</div></section>`);
     g.rows.forEach(r=>{
-      const val=r.key==='version'?APP_VERSION:r.value;
-      const row=el(`<div class="row info"><div class="label">${r.label}</div>${r.href?`<a class="value link" href="${r.href}" target="_blank" rel="noopener">${val}</a>`:`<div class="value">${val}</div>`}</div>`);
+      const val=r.key==='version'?versionText():r.value;
+      const row=el(`<div class="row info"><div class="label">${esc(r.label)}</div>${r.href?`<a class="value link" href="${r.href}" target="_blank" rel="noopener">${esc(val)}</a>`:`<div class="value">${esc(val)}</div>`}</div>`);
       if(r.href) row.querySelector('a').onclick=e=>{
         const B=window.Capacitor?.Plugins?.Browser;
         if(B){ e.preventDefault(); B.open({url:r.href}).catch(()=>{}); }
@@ -372,15 +561,20 @@ function renderInfo(){
   });
   host.appendChild(el('<section class="card"><div class="row danger"><span class="label">撤销授权或重置设置</span></div></section>'))
     .onclick=()=>showDialog('撤销授权或重置设置','这会清除全部设置并恢复默认状态，确定要继续吗？','重置',async()=>{ await Store.clear(); location.reload(); });
+  if(keepScroll!==null) mainEl.scrollTop=keepScroll;
 }
 
 function switchView(name,push=true){
+  if(push&&current===name) return;
+  const mainEl=document.querySelector('main');
+  if(current&&current!==name) viewScroll[current]=mainEl.scrollTop;
   if(push&&current!==name){ stack.push(current); try{history.pushState({v:name},'')}catch(e){} }
   current=name;
   document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id==='view-'+name));
   document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active',t.dataset.view===name));
   $('#page-title').textContent={home:'首页',settings:'设置',info:'信息'}[name];
   if(name==='home') renderHome();
+  mainEl.scrollTop=viewScroll[name]||0;
 }
 function back(){
   if(!$('#modal').hidden){ $('#modal').hidden=true; return; }
@@ -485,8 +679,16 @@ $('#scan-close').onclick=()=>{ stopScan(); $('#scan-modal').hidden=true; $('#imp
 $('#scan-modal').onclick=e=>{ if(e.target===$('#scan-modal')){ stopScan(); $('#scan-modal').hidden=true; $('#import-modal').hidden=false; } };
 
 (async()=>{
-  await Promise.all([initStore(),loadVersion()]);
+  await Promise.all([initStore(),loadVersion(),loadBuildInfo()]);
   applyAccent(Store.get('accent',ACCENTS[0]));
   applyTheme(Store.get('theme',0));
   renderSettings(); renderInfo(); switchView('home',false);
+  loadNpuInfo();
+  if(window.Capacitor?.Plugins?.Filesystem) ensureAllFilesAccess(false);
 })();
+
+if(window.Capacitor?.Plugins?.App){
+  window.Capacitor.Plugins.App.addListener('appStateChange',(state)=>{
+    if(state.isActive) syncSharedConfig(true);
+  });
+}

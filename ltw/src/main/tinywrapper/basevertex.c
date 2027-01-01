@@ -15,6 +15,7 @@
 #include "egl.h"
 #include "main.h"
 #include "debug.h"
+#include "fixed_pipeline.h"
 
 typedef struct {
     GLuint count;
@@ -52,19 +53,21 @@ GLint type_bytes(GLenum type) {
     }
 }
 
-static void restore_state(GLuint element_buffer) {
-    es3_functions.glBindBuffer(GL_DRAW_INDIRECT_BUFFER, current_context->bound_buffers[get_buffer_index(GL_DRAW_INDIRECT_BUFFER)]);
+static void restore_state(GLint element_buffer, GLint indirect_buffer) {
+    es3_functions.glBindBuffer(GL_DRAW_INDIRECT_BUFFER, (GLuint)indirect_buffer);
+    es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)element_buffer);
 }
 
 void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint basevertex) {
-    LTW_ENTER("glDrawElementsBaseVertex");
-    if(!current_context) { LTW_EXIT(); return; }
+    if(!current_context) return;
+    fp_flush_immediate_batch();
     if(current_context->drawelementsbasevertex != NULL) {
         current_context->drawelementsbasevertex(mode, count, type, indices, basevertex);
         return;
     }
     basevertex_renderer_t *renderer = &current_context->basevertex;
     if(!renderer->ready) return;
+    if(count < 0) return;
     GLint elementbuffer;
     es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &elementbuffer);
     if(elementbuffer == 0) {
@@ -82,6 +85,8 @@ void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const voi
         LTW_ERROR_PRINTF("LTW: misaligned base vertex draw not supported");
         return;
     }
+    GLint indirectbuffer = 0;
+    es3_functions.glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &indirectbuffer);
     indirect_pass_t indirect_pass;
     indirect_pass.count = count;
     indirect_pass.firstIndex = indicesPointer / typeBytes;
@@ -91,7 +96,7 @@ void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const voi
     es3_functions.glBindBuffer(GL_DRAW_INDIRECT_BUFFER, renderer->indirectRenderBuffer);
     es3_functions.glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof(indirect_pass_t), &indirect_pass, GL_STREAM_DRAW);
     es3_functions.glDrawElementsIndirect(mode, type, 0);
-    restore_state(elementbuffer);
+    restore_state(elementbuffer, indirectbuffer);
 }
 
 // 注释
@@ -102,12 +107,23 @@ void glMultiDrawElementsBaseVertex(GLenum mode,
                                    const void * const *indices,
                                    GLsizei drawcount,
                                    const GLint *basevertex) {
-    LTW_ENTER("glMultiDrawElementsBaseVertex");
-    if(!current_context) { LTW_EXIT(); return; }
+    if(!current_context) return;
+    fp_flush_immediate_batch();
     // 添加参数验证
     if(!count || !indices || !basevertex) {
         LTW_ERROR_PRINTF("LTW: NULL pointer passed to glMultiDrawElementsBaseVertex");
         return;
+    }
+    // 检查 drawcount 大小，防止栈溢出和负数（先于直通分支循环校验）
+    if(drawcount <= 0 || drawcount > 10000) {
+        LTW_ERROR_PRINTF("LTW: invalid drawcount: %d", drawcount);
+        return;
+    }
+    for(GLsizei i = 0; i < drawcount; i++) {
+        if(count[i] < 0) {
+            LTW_ERROR_PRINTF("LTW: negative count in multi base vertex draw at %d", i);
+            return;
+        }
     }
     if(current_context->drawelementsbasevertex != NULL) {
         for(GLsizei i = 0; i < drawcount; i++) {
@@ -129,31 +145,16 @@ void glMultiDrawElementsBaseVertex(GLenum mode,
         LTW_ERROR_PRINTF("LTW: unsupported type for multi base vertex draw");
         return;
     }
-    // 检查 drawcount 大小，防止栈溢出和负数
-    if(drawcount <= 0 || drawcount > 10000) {
-        LTW_ERROR_PRINTF("LTW: invalid drawcount: %d", drawcount);
-        return;
-    }
-    // 检查整数溢出
-    if(drawcount > SIZE_MAX / sizeof(indirect_pass_t)) {
-        LTW_ERROR_PRINTF("LTW: drawcount overflow: %d", drawcount);
-        return;
-    }
-    size_t alloc_size = sizeof(indirect_pass_t) * drawcount;
+    size_t alloc_size = sizeof(indirect_pass_t) * (size_t)drawcount;
     indirect_pass_t* indirect_passes = malloc(alloc_size);
     if(!indirect_passes) {
         LTW_ERROR_PRINTF("LTW: Failed to allocate memory for indirect passes");
         return;
     }
     for(GLsizei i = 0; i < drawcount; i++) {
-        // 添加对单个 indices 数组的检查
-        if(!indices[i]) {
-            LTW_ERROR_PRINTF("LTW: NULL indices pointer at draw %i", i);
-            free(indirect_passes);
-            return;
-        }
+        // EBO 绑定时 indices[i] == NULL 表示字节偏移 0，是合法调用。
         uintptr_t indicesPointer = (uintptr_t)indices[i];
-        if(indicesPointer % typeBytes != 0) {
+        if(indicesPointer % (uintptr_t)typeBytes != 0) {
             LTW_ERROR_PRINTF("LTW: misaligned base vertex draw not supported (draw %i)", i);
             free(indirect_passes);
             return;
@@ -165,6 +166,8 @@ void glMultiDrawElementsBaseVertex(GLenum mode,
         pass->instanceCount = 1;
         pass->reservedMustBeZero = 0;
     }
+    GLint indirectbuffer = 0;
+    es3_functions.glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &indirectbuffer);
     es3_functions.glBindBuffer(GL_DRAW_INDIRECT_BUFFER, renderer->indirectRenderBuffer);
     es3_functions.glBufferData(GL_DRAW_INDIRECT_BUFFER, alloc_size, indirect_passes, GL_STREAM_DRAW);
     if(current_context->multidraw_indirect) {
@@ -173,5 +176,5 @@ void glMultiDrawElementsBaseVertex(GLenum mode,
         es3_functions.glDrawElementsIndirect(mode, type, (void*)(sizeof(indirect_pass_t) * i));
     }
     free(indirect_passes);
-    restore_state(elementbuffer);
+    restore_state(elementbuffer, indirectbuffer);
 }

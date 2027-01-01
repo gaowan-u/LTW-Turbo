@@ -18,3 +18,8 @@ capacitor-android/app/debug/
 capacitor-android/app/build/
 capacitor-android/.gradle/
 capacitor-android/local.properties
+
+# clangd 本地解析配置与第三方 GLES/EGL 头文件（仅供本地编辑器使用，勿提交）
+ltw/src/main/tinywrapper/.clangd
+ltw/src/main/tinywrapper/.clangd-include/
+docs/vision-and-ideas.md

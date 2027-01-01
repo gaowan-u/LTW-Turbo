@@ -23,6 +23,7 @@
 #include <string.h>
 #include "proc.h"
 #include "egl.h"
+#include "ltw_config.h"
 #include "glformats.h"
 #include "main.h"
 #include "swizzle.h"
@@ -80,6 +81,9 @@ void *glMapBuffer(GLenum target, GLenum access) {
         GLint eab = 0;
         es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eab);
         if(eab != 0) ltw_ebo_shadow_invalidate((GLuint)eab);
+    }
+    if(target == GL_ARRAY_BUFFER && (access_range & GL_MAP_WRITE_BIT)) {
+        fp_invalidate_vbo_upload((GLuint)current_context->bound_buffers[0]);
     }
     es3_functions.glGetBufferParameteriv(target, GL_BUFFER_SIZE, &length);
     return es3_functions.glMapBufferRange(target, 0, length, access_range);
@@ -224,6 +228,15 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint *p
 
 void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *data) {
     if(!current_context) return;
+    fp_flush_immediate_batch();
+    // MathCode: 云黑闪诊断——OptiFine 可能走 TexImage2D 重传 lightmap
+    if(width == 16 && height == 16 && data != NULL && level == 0 &&
+       ltw_config_get_bool("lightmapTrace", false)) {
+        const unsigned char* p = (const unsigned char*)data;
+        LTW_ERROR_PRINTF("[LMT] lmup2d fmt=0x%x type=0x%x internal=0x%x row0=[%02x %02x %02x %02x | %02x %02x %02x %02x]",
+                         format, type, (unsigned)internalformat,
+                         p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+    }
     if (isProxyTexture(target)) {
         current_context->proxy_width = ((width<<level)>current_context->maxTextureSize)?0:width;
         current_context->proxy_height = ((height<<level)>current_context->maxTextureSize)?0:height;
@@ -231,7 +244,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei widt
     } else {
         if(data != NULL) swizzle_process_upload(target, &format, &type);
         pick_internalformat(&internalformat, &type, &format, &data);
-        GLTRACE_CALL(glTexImage2D, es3_functions.glTexImage2D(target, level, internalformat, width, height, border, format, type, data));
+        es3_functions.glTexImage2D(target, level, internalformat, width, height, border, format, type, data);
         // 内部格式可能变化：固定管线纹理格式缓存失效
         fp_texture_upload_invalidate();
     }
@@ -279,32 +292,45 @@ void glTexParameteri( 	GLenum target,
     if(!filter_params_float(target, pname, (GLfloat)param)) return;
     param = sanitize_texparam_value(pname, param);
     swizzle_process_swizzle_param(target, pname, &param);
-    GLTRACE_CALL(glTexParameteri, es3_functions.glTexParameteri(target, pname, param));
+    es3_functions.glTexParameteri(target, pname, param);
 }
 
+// glTexParameterfv/iv 的指针按 pname 可能是标量（1 个）或四分量（如
+// GL_TEXTURE_SWIZZLE_RGBA / GL_TEXTURE_BORDER_COLOR），不能固定拷贝 4 个元素。
+static int tex_parameter_value_count(GLenum pname) {
+    switch(pname) {
+        case GL_TEXTURE_SWIZZLE_RGBA:
+        case GL_TEXTURE_BORDER_COLOR:
+            return 4;
+        default:
+            return 1;
+    }
+}
 void glTexParameterfv( 	GLenum target,
                           GLenum pname,
                           const GLfloat * params) {
-    if(!current_context) return;
+    if(!current_context || !params) return;
     if(!filter_params_integer(target, pname, (GLint)*params)) return;
     if(!filter_params_float(target, pname, *params)) return;
-    GLfloat sanitized[4];
-    memcpy(sanitized, params, 4 * sizeof(GLfloat));
+    int count = tex_parameter_value_count(pname);
+    GLfloat sanitized[4] = {0};
+    memcpy(sanitized, params, (size_t)count * sizeof(GLfloat));
     if(pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T || pname == GL_TEXTURE_WRAP_R) {
-        for(int i = 0; i < 4; i++) sanitized[i] = (GLfloat)sanitize_texparam_value(pname, (GLint)sanitized[i]);
+        for(int i = 0; i < count; i++) sanitized[i] = (GLfloat)sanitize_texparam_value(pname, (GLint)sanitized[i]);
     }
     es3_functions.glTexParameterfv(target, pname, sanitized);
 }
 void glTexParameteriv( 	GLenum target,
                           GLenum pname,
                           const GLint * params) {
-    if(!current_context) return;
+    if(!current_context || !params) return;
     if(!filter_params_integer(target, pname, *params)) return;
     if(!filter_params_float(target, pname, (GLfloat)*params)) return;
-    GLint sanitized[4];
-    memcpy(sanitized, params, 4 * sizeof(GLint));
+    int count = tex_parameter_value_count(pname);
+    GLint sanitized[4] = {0};
+    memcpy(sanitized, params, (size_t)count * sizeof(GLint));
     if(pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T || pname == GL_TEXTURE_WRAP_R) {
-        for(int i = 0; i < 4; i++) sanitized[i] = sanitize_texparam_value(pname, sanitized[i]);
+        for(int i = 0; i < count; i++) sanitized[i] = sanitize_texparam_value(pname, sanitized[i]);
     }
     swizzle_process_swizzle_param(target, pname, (const GLenum*)sanitized);
     es3_functions.glTexParameteriv(target, pname, sanitized);
@@ -367,6 +393,9 @@ void glBufferStorage(GLenum target,
     if(target == GL_ELEMENT_ARRAY_BUFFER && data != NULL) {
         ltw_ebo_shadow_upload(target, size, data, 0, true);
     }
+    if(target == GL_ARRAY_BUFFER) {
+        fp_invalidate_vbo_upload((GLuint)current_context->bound_buffers[0]);
+    }
 }
 
 void *glMapBufferRange( 	GLenum target,
@@ -380,7 +409,13 @@ void *glMapBufferRange( 	GLenum target,
         es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eab);
         if(eab != 0) ltw_ebo_shadow_invalidate((GLuint)eab);
     }
-    return es3_functions.glMapBufferRange(target, offset, length, access);
+    if(current_context && target == GL_ARRAY_BUFFER &&
+       (access & (GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_INVALIDATE_RANGE_BIT))) {
+        fp_invalidate_vbo_upload((GLuint)current_context->bound_buffers[0]);
+    }
+    GLvoid* _fp_map_ret = NULL;
+    _fp_map_ret = es3_functions.glMapBufferRange(target, offset, length, access);
+    return _fp_map_ret;
 }
 
 void glFlushMappedBufferRange( 	GLenum target,
@@ -464,8 +499,25 @@ static bool is_fixed_function_cap(GLenum cap) {
 
 void glEnable(GLenum cap) {
     if(!current_context) return;
+    // 批次内状态（GL_TEXTURE_2D/GL_ALPHA_TEST/GL_BLEND）：只更新 CPU 跟踪，
+    // 不冲刷批次。F3 每行 drawRect 会开关纹理/混合，若每次都冲刷，
+    // 整段文字无法合并成一次提交（见 docs/f3-overlay-single-submit-plan.md）。
+    if(cap == GL_TEXTURE_2D || cap == GL_ALPHA_TEST || cap == GL_BLEND) {
+        if(cap == GL_TEXTURE_2D) {
+            fp_set_texture_enabled(true);
+            fp_dl_capture_texture_enable(true);
+        } else if(cap == GL_ALPHA_TEST) {
+            fp_set_alpha_test(true);
+        } else {
+            fp_set_blend_enabled(true);
+        }
+        if(!is_fixed_function_cap(cap)) es3_functions.glEnable(cap);
+        return;
+    }
+    fp_flush_immediate_batch();
     if(cap == GL_DEBUG_OUTPUT && !debug) return;
     if(is_fixed_function_cap(cap)) {
+        fp_set_fixed_lighting_cap(cap, true);
         if(cap == GL_TEXTURE_2D) {
             fp_set_texture_enabled(true);
             fp_dl_capture_texture_enable(true);
@@ -473,6 +525,7 @@ void glEnable(GLenum cap) {
         if(cap == GL_ALPHA_TEST) fp_set_alpha_test(true);
         return;
     }
+    if(cap == GL_PRIMITIVE_RESTART_FIXED_INDEX) fp_set_restart_enabled(true);
     // 之前只透传 GL_BLEND，GL_DEPTH_TEST / GL_CULL_FACE / GL_POLYGON_OFFSET_FILL /
     // GL_SCISSOR_TEST 等全部被吞掉。MC 1.12 画方块破坏裂纹时依赖
     // glEnable(GL_POLYGON_OFFSET_FILL) + glPolygonOffset(-1,-10) 把裂纹推离
@@ -482,7 +535,21 @@ void glEnable(GLenum cap) {
 
 void glDisable(GLenum cap) {
     if(!current_context) return;
+    if(cap == GL_TEXTURE_2D || cap == GL_ALPHA_TEST || cap == GL_BLEND) {
+        if(cap == GL_TEXTURE_2D) {
+            fp_set_texture_enabled(false);
+            fp_dl_capture_texture_enable(false);
+        } else if(cap == GL_ALPHA_TEST) {
+            fp_set_alpha_test(false);
+        } else {
+            fp_set_blend_enabled(false);
+        }
+        if(!is_fixed_function_cap(cap)) es3_functions.glDisable(cap);
+        return;
+    }
+    fp_flush_immediate_batch();
     if(is_fixed_function_cap(cap)) {
+        fp_set_fixed_lighting_cap(cap, false);
         if(cap == GL_TEXTURE_2D) {
             fp_set_texture_enabled(false);
             fp_dl_capture_texture_enable(false);
@@ -490,14 +557,14 @@ void glDisable(GLenum cap) {
         if(cap == GL_ALPHA_TEST) fp_set_alpha_test(false);
         return;
     }
+    if(cap == GL_PRIMITIVE_RESTART_FIXED_INDEX) fp_set_restart_enabled(false);
     es3_functions.glDisable(cap);
 }
 
-// Pass-through wrappers with double-drain error tracing (LTW_DEBUG trace
-// hunt for the recurring 0x500 INVALID_ENUM).
 void glBindTexture(GLenum target, GLuint texture) {
     if(!current_context) return;
-    GLTRACE_CALL(glBindTexture, es3_functions.glBindTexture(target, texture));
+    fp_flush_immediate_batch();
+    es3_functions.glBindTexture(target, texture);
     // unit0 绑定用 CPU 维护（免去每次绑定的驱动查询），单通道格式走本地缓存
     if(target == GL_TEXTURE_2D) fp_notify_texture_bind_tex(texture);
     // 显示列表编译期间：记录纹理绑定，回放时按录制单元恢复
@@ -505,7 +572,8 @@ void glBindTexture(GLenum target, GLuint texture) {
 }
 void glActiveTexture(GLenum texture) {
     if(!current_context) return;
-    GLTRACE_CALL(glActiveTexture, es3_functions.glActiveTexture(texture));
+    fp_flush_immediate_batch();
+    es3_functions.glActiveTexture(texture);
     fp_set_active_texture(texture);
 }
 void glActiveTextureARB(GLenum texture) {
@@ -513,51 +581,65 @@ void glActiveTextureARB(GLenum texture) {
 }
 void glPixelStorei(GLenum pname, GLint param) {
     if(!current_context) return;
-    GLTRACE_CALL(glPixelStorei, es3_functions.glPixelStorei(pname, param));
+    es3_functions.glPixelStorei(pname, param);
 }
 void glGenerateMipmap(GLenum target) {
     if(!current_context) return;
-    GLTRACE_CALL(glGenerateMipmap, es3_functions.glGenerateMipmap(target));
+    fp_flush_immediate_batch();
+    es3_functions.glGenerateMipmap(target);
 }
 void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
     if(!current_context) return;
-    GLTRACE_CALL(glViewport, es3_functions.glViewport(x, y, width, height));
+    fp_flush_immediate_batch();
+    es3_functions.glViewport(x, y, width, height);
 }
 void glBlendFunc(GLenum sfactor, GLenum dfactor) {
     if(!current_context) return;
-    GLTRACE_CALL(glBlendFunc, es3_functions.glBlendFunc(sfactor, dfactor));
+    // 不冲刷批次：blend func 已 CPU 跟踪并进批次快照（drawRect 每行都会
+    // tryBlendFuncSeparate，冲刷会把 F3 文字段拆成一行一提交）。
+    fp_set_blend_func(sfactor, dfactor);
+    es3_functions.glBlendFunc(sfactor, dfactor);
 }
 void glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {
     if(!current_context) return;
-    GLTRACE_CALL(glBlendFuncSeparate, es3_functions.glBlendFuncSeparate(sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha));
+    fp_set_blend_func_separate(sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha);
+    es3_functions.glBlendFuncSeparate(sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha);
 }
 void glDepthFunc(GLenum func) {
     if(!current_context) return;
-    GLTRACE_CALL(glDepthFunc, es3_functions.glDepthFunc(func));
+    fp_flush_immediate_batch();
+    es3_functions.glDepthFunc(func);
 }
 void glDepthMask(GLboolean flag) {
     if(!current_context) return;
-    GLTRACE_CALL(glDepthMask, es3_functions.glDepthMask(flag));
+    fp_flush_immediate_batch();
+    fp_set_depth_mask(flag != GL_FALSE);
+    es3_functions.glDepthMask(flag);
 }
 void glColorMask(GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha) {
     if(!current_context) return;
-    GLTRACE_CALL(glColorMask, es3_functions.glColorMask(red, green, blue, alpha));
+    fp_flush_immediate_batch();
+    es3_functions.glColorMask(red, green, blue, alpha);
 }
 void glCullFace(GLenum mode) {
     if(!current_context) return;
-    GLTRACE_CALL(glCullFace, es3_functions.glCullFace(mode));
+    fp_flush_immediate_batch();
+    es3_functions.glCullFace(mode);
 }
 void glStencilFunc(GLenum func, GLint ref, GLuint mask) {
     if(!current_context) return;
-    GLTRACE_CALL(glStencilFunc, es3_functions.glStencilFunc(func, ref, mask));
+    fp_flush_immediate_batch();
+    es3_functions.glStencilFunc(func, ref, mask);
 }
 void glStencilMask(GLuint mask) {
     if(!current_context) return;
-    GLTRACE_CALL(glStencilMask, es3_functions.glStencilMask(mask));
+    fp_flush_immediate_batch();
+    es3_functions.glStencilMask(mask);
 }
 void glLineWidth(GLfloat width) {
     if(!current_context) return;
-    GLTRACE_CALL(glLineWidth, es3_functions.glLineWidth(width));
+    fp_flush_immediate_batch();
+    es3_functions.glLineWidth(width);
 }
 void glHint(GLenum target, GLenum mode) {
     if(!current_context) return;
@@ -566,151 +648,184 @@ void glHint(GLenum target, GLenum mode) {
     // 桌面枚举在 ES 上是非法枚举，直接产生 1280 Invalid enum（即日志里
     // "@ Pre startup 1280" 的来源），这里把桌面 hint 吞掉。
     if(target != GL_GENERATE_MIPMAP_HINT && target != GL_FRAGMENT_SHADER_DERIVATIVE_HINT) return;
-    GLTRACE_CALL(glHint, es3_functions.glHint(target, mode));
+    es3_functions.glHint(target, mode);
 }
 void glBufferData(GLenum target, GLsizeiptr size, const void* data, GLenum usage) {
     if(!current_context) return;
-    GLTRACE_CALL(glBufferData, es3_functions.glBufferData(target, size, data, usage));
+    es3_functions.glBufferData(target, size, data, usage);
     ltw_ebo_shadow_upload(target, size, data, 0, true);
+    // MathCode: MC Tessellator 每帧用 glBufferData 整量上传顶点（data 仍是
+    // 有效 CPU 指针），记录供实体常量 lightmap 快照解引用 UV1；
+    // data==NULL 时使旧缓存失效，避免解引用已被替换的缓冲。
+    if(target == GL_ARRAY_BUFFER) {
+        fp_note_vbo_upload((GLuint)current_context->bound_buffers[0], 0, size, data);
+    }
 }
 void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void* data) {
     if(!current_context) return;
-    GLTRACE_CALL(glBufferSubData, es3_functions.glBufferSubData(target, offset, size, data));
+    es3_functions.glBufferSubData(target, offset, size, data);
     ltw_ebo_shadow_upload(target, size, data, offset, false);
+    // MathCode: 记录 ARRAY_BUFFER 上传（data 仍是有效 CPU 指针），
+    // 实体常量 lightmap 快照的 VBO 数据源；data==NULL 时失效旧缓存。
+    if(target == GL_ARRAY_BUFFER) {
+        fp_note_vbo_upload((GLuint)current_context->bound_buffers[0], offset, size, data);
+    }
 }
 void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
     if(!current_context) return;
-    for(GLsizei i = 0; i < n; i++) {
-        if(buffers) ltw_ebo_shadow_invalidate(buffers[i]);
+    if(buffers) {
+        for(GLsizei i = 0; i < n; i++) {
+            ltw_ebo_shadow_invalidate(buffers[i]);
+            fp_invalidate_vbo_upload(buffers[i]);
+        }
     }
     es3_functions.glDeleteBuffers(n, buffers);
 }
 void glCompileShader(GLuint shader) {
     if(!current_context) return;
-    GLTRACE_CALL(glCompileShader, es3_functions.glCompileShader(shader));
+    es3_functions.glCompileShader(shader);
 }
+// 默认固定管线 program 采用粘性绑定（逻辑 program=0 时实际仍绑 fp_program），
+// 应用在逻辑无 program 时调用 glUniform 属于桌面 GL 的非法操作，直接忽略，
+// 避免误改默认 shader 的 uniform 而 CPU 缓存不知情。
 void glUniform1i(GLint location, GLint v0) {
-    if(!current_context) return;
-    GLTRACE_CALL(glUniform1i, es3_functions.glUniform1i(location, v0));
+    if(!current_context || current_context->program == 0) return;
+    es3_functions.glUniform1i(location, v0);
 }
 void glUniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3) {
-    if(!current_context) return;
-    GLTRACE_CALL(glUniform4f, es3_functions.glUniform4f(location, v0, v1, v2, v3));
+    if(!current_context || current_context->program == 0) return;
+    es3_functions.glUniform4f(location, v0, v1, v2, v3);
 }
 void glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) {
-    if(!current_context) return;
-    GLTRACE_CALL(glUniformMatrix4fv, es3_functions.glUniformMatrix4fv(location, count, transpose, value));
+    if(!current_context || current_context->program == 0) return;
+    es3_functions.glUniformMatrix4fv(location, count, transpose, value);
 }
 void glStencilOp(GLenum sfail, GLenum dpfail, GLenum dppass) {
     if(!current_context) return;
-    GLTRACE_CALL(glStencilOp, es3_functions.glStencilOp(sfail, dpfail, dppass));
+    fp_flush_immediate_batch();
+    es3_functions.glStencilOp(sfail, dpfail, dppass);
 }
 void glStencilFuncSeparate(GLenum face, GLenum func, GLint ref, GLuint mask) {
     if(!current_context) return;
-    GLTRACE_CALL(glStencilFuncSeparate, es3_functions.glStencilFuncSeparate(face, func, ref, mask));
+    fp_flush_immediate_batch();
+    es3_functions.glStencilFuncSeparate(face, func, ref, mask);
 }
 void glStencilOpSeparate(GLenum face, GLenum sfail, GLenum dpfail, GLenum dppass) {
     if(!current_context) return;
-    GLTRACE_CALL(glStencilOpSeparate, es3_functions.glStencilOpSeparate(face, sfail, dpfail, dppass));
+    fp_flush_immediate_batch();
+    es3_functions.glStencilOpSeparate(face, sfail, dpfail, dppass);
 }
 void glStencilMaskSeparate(GLenum face, GLuint mask) {
     if(!current_context) return;
-    GLTRACE_CALL(glStencilMaskSeparate, es3_functions.glStencilMaskSeparate(face, mask));
+    fp_flush_immediate_batch();
+    es3_functions.glStencilMaskSeparate(face, mask);
 }
 void glPolygonOffset(GLfloat factor, GLfloat units) {
     if(!current_context) return;
-    GLTRACE_CALL(glPolygonOffset, es3_functions.glPolygonOffset(factor, units));
+    fp_flush_immediate_batch();
+    es3_functions.glPolygonOffset(factor, units);
 }
 void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
     if(!current_context) return;
-    GLTRACE_CALL(glScissor, es3_functions.glScissor(x, y, width, height));
+    fp_flush_immediate_batch();
+    es3_functions.glScissor(x, y, width, height);
 }
 void glClearDepthf(GLclampf d) {
     if(!current_context) return;
-    GLTRACE_CALL(glClearDepthf, es3_functions.glClearDepthf(d));
+    es3_functions.glClearDepthf(d);
 }
 void glClearStencil(GLint s) {
     if(!current_context) return;
-    GLTRACE_CALL(glClearStencil, es3_functions.glClearStencil(s));
+    es3_functions.glClearStencil(s);
 }
 void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei primcount) {
     if(!current_context) return;
-    GLTRACE_CALL(glDrawArraysInstanced, es3_functions.glDrawArraysInstanced(mode, first, count, primcount));
+    fp_flush_immediate_batch();
+    es3_functions.glDrawArraysInstanced(mode, first, count, primcount);
 }
 void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei primcount) {
     if(!current_context) return;
-    GLTRACE_CALL(glDrawElementsInstanced, es3_functions.glDrawElementsInstanced(mode, count, type, indices, primcount));
+    fp_flush_immediate_batch();
+    es3_functions.glDrawElementsInstanced(mode, count, type, indices, primcount);
 }
 void glVertexAttribDivisor(GLuint index, GLuint divisor) {
     if(!current_context) return;
-    GLTRACE_CALL(glVertexAttribDivisor, es3_functions.glVertexAttribDivisor(index, divisor));
+    es3_functions.glVertexAttribDivisor(index, divisor);
 }
 void glEnableVertexAttribArray(GLuint index) {
     if(!current_context) return;
-    GLTRACE_CALL(glEnableVertexAttribArray, es3_functions.glEnableVertexAttribArray(index));
+    fp_invalidate_attr_cache();
+    es3_functions.glEnableVertexAttribArray(index);
 }
 void glDisableVertexAttribArray(GLuint index) {
     if(!current_context) return;
-    GLTRACE_CALL(glDisableVertexAttribArray, es3_functions.glDisableVertexAttribArray(index));
+    fp_invalidate_attr_cache();
+    es3_functions.glDisableVertexAttribArray(index);
 }
 void glUniform2f(GLint location, GLfloat v0, GLfloat v1) {
-    if(!current_context) return;
-    GLTRACE_CALL(glUniform2f, es3_functions.glUniform2f(location, v0, v1));
+    if(!current_context || current_context->program == 0) return;
+    es3_functions.glUniform2f(location, v0, v1);
 }
 void glUniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2) {
-    if(!current_context) return;
-    GLTRACE_CALL(glUniform3f, es3_functions.glUniform3f(location, v0, v1, v2));
+    if(!current_context || current_context->program == 0) return;
+    es3_functions.glUniform3f(location, v0, v1, v2);
 }
 void glUniform2fv(GLint location, GLsizei count, const GLfloat* value) {
-    if(!current_context) return;
-    GLTRACE_CALL(glUniform2fv, es3_functions.glUniform2fv(location, count, value));
+    if(!current_context || current_context->program == 0) return;
+    es3_functions.glUniform2fv(location, count, value);
 }
 void glUniform3fv(GLint location, GLsizei count, const GLfloat* value) {
-    if(!current_context) return;
-    GLTRACE_CALL(glUniform3fv, es3_functions.glUniform3fv(location, count, value));
+    if(!current_context || current_context->program == 0) return;
+    es3_functions.glUniform3fv(location, count, value);
 }
 GLint glGetUniformLocation(GLuint program, const GLchar* name) {
     GLint ret = -1;
     if(!current_context) return -1;
-    GLTRACE_CALL(glGetUniformLocation, ret = es3_functions.glGetUniformLocation(program, name));
+    ret = es3_functions.glGetUniformLocation(program, name);
     return ret;
 }
 void glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, const void* pixels) {
     if(!current_context) return;
-    GLTRACE_CALL(glTexImage3D, es3_functions.glTexImage3D(target, level, internalformat, width, height, depth, border, format, type, pixels));
+    es3_functions.glTexImage3D(target, level, internalformat, width, height, depth, border, format, type, pixels);
 }
 void glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const void* pixels) {
     if(!current_context) return;
-    GLTRACE_CALL(glTexSubImage3D, es3_functions.glTexSubImage3D(target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, pixels));
+    es3_functions.glTexSubImage3D(target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, pixels);
 }
 void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width, GLsizei height, GLint border) {
     if(!current_context) return;
-    GLTRACE_CALL(glCopyTexImage2D, es3_functions.glCopyTexImage2D(target, level, internalformat, x, y, width, height, border));
+    fp_flush_immediate_batch();
+    es3_functions.glCopyTexImage2D(target, level, internalformat, x, y, width, height, border);
     fp_texture_upload_invalidate();
 }
 void glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter) {
     if(!current_context) return;
-    GLTRACE_CALL(glBlitFramebuffer, es3_functions.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter));
+    fp_flush_immediate_batch();
+    es3_functions.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
 }
 void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices) {
     if(!current_context) return;
-    if(fp_dl_capture_client_draw(mode, (GLint)start, count, true, type, indices)) return;
+    fp_flush_immediate_batch();
+    // 索引绘制的顶点基址不随 start 平移；DL 捕获按 glDrawElements 语义 first=0。
+    if(fp_dl_capture_client_draw(mode, 0, count, true, type, indices)) return;
     // 与 glDrawElements 走同一套兼容处理：QUADS 展开 + 无 program 时固定管线。
     if(ltw_quads_draw_elements(mode, count, type, indices)) return;
     if(fp_try_draw_elements(mode, count, type, indices)) return;
-    GLTRACE_CALL(glDrawRangeElements, es3_functions.glDrawRangeElements(mode, start, end, count, type, indices));
+    es3_functions.glDrawRangeElements(mode, start, end, count, type, indices);
 }
 void glSampleCoverage(GLfloat value, GLboolean invert) {
     if(!current_context) return;
-    GLTRACE_CALL(glSampleCoverage, es3_functions.glSampleCoverage(value, invert));
+    es3_functions.glSampleCoverage(value, invert);
 }
 void glFlush(void) {
     if(!current_context) return;
-    GLTRACE_CALL(glFlush, es3_functions.glFlush());
+    fp_flush_immediate_batch();
+    es3_functions.glFlush();
 }
 void glFinish(void) {
     if(!current_context) return;
-    GLTRACE_CALL(glFinish, es3_functions.glFinish());
+    fp_flush_immediate_batch();
+    es3_functions.glFinish();
 }
 
 // GLES 3.x 中 glGetTexParameter 支持查询的 pname。桌面 GL 独有的 pname
@@ -808,21 +923,17 @@ static void texparam_defaults(GLenum pname, GLint* params) {
 }
 
 void glGetTexParameteriv(GLenum target, GLenum pname, GLint* params) {
-    LTW_ENTER("glGetTexParameteriv");
-    if(!current_context) { LTW_EXIT(); return; }
+    if(!current_context) return;
     if(!is_gles_texparam_target(target) || !is_gles_texparam_pname(pname)) {
         // 不透传：驱动不会收到非法枚举，错误队列保持干净
         texparam_defaults(pname, params);
-        LTW_EXIT();
         return;
     }
-    GLTRACE_CALL(glGetTexParameteriv, es3_functions.glGetTexParameteriv(target, pname, params));
-    LTW_EXIT();
+    es3_functions.glGetTexParameteriv(target, pname, params);
 }
 
 void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {
-    LTW_ENTER("glGetTexParameterfv");
-    if(!current_context) { LTW_EXIT(); return; }
+    if(!current_context) return;
     if(!is_gles_texparam_target(target) || !is_gles_texparam_pname(pname)) {
         GLint def[4] = {0};
         texparam_defaults(pname, def);
@@ -830,11 +941,9 @@ void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {
         params[1] = (GLfloat)def[1];
         params[2] = (GLfloat)def[2];
         params[3] = (GLfloat)def[3];
-        LTW_EXIT();
         return;
     }
-    GLTRACE_CALL(glGetTexParameterfv, es3_functions.glGetTexParameterfv(target, pname, params));
-    LTW_EXIT();
+    es3_functions.glGetTexParameterfv(target, pname, params);
 }
 
 INTERNAL int get_buffer_index(GLenum buffer) {
@@ -875,6 +984,7 @@ INTERNAL GLenum get_base_buffer_enum(int buffer_index) {
 void glBindBuffer(GLenum buffer, GLuint name) {
     if(!current_context) return;
     es3_functions.glBindBuffer(buffer, name);
+    if(buffer == GL_ELEMENT_ARRAY_BUFFER) fp_notify_eab_bind();
     int buffer_index = get_buffer_index(buffer);
     if(buffer_index == -1) return;
     current_context->bound_buffers[buffer_index] = name;
@@ -902,6 +1012,7 @@ static basebuffer_binding_t* set_basebuffer(GLenum target, GLuint index, GLuint 
 void glBindBufferBase(GLenum target, GLuint index, GLuint buffer) {
     if(!current_context) return;
     es3_functions.glBindBufferBase(target, index, buffer);
+    if(target == GL_ELEMENT_ARRAY_BUFFER) fp_notify_eab_bind();
     basebuffer_binding_t * binding = set_basebuffer(target, index, buffer);
     if(!binding) return;
     binding->ranged = false;
@@ -910,6 +1021,7 @@ void glBindBufferBase(GLenum target, GLuint index, GLuint buffer) {
 void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) {
     if(!current_context) return;
     es3_functions.glBindBufferRange(target, index, buffer, offset, size);
+    if(target == GL_ELEMENT_ARRAY_BUFFER) fp_notify_eab_bind();
     basebuffer_binding_t * binding = set_basebuffer(target, index, buffer);
     if(!binding) return;
     binding->ranged = true;
@@ -919,22 +1031,32 @@ void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offs
 
 void glUseProgram(GLuint program) {
     if(!current_context) return;
-    GLTRACE_CALL(glUseProgram, es3_functions.glUseProgram(program));
+    fp_flush_immediate_batch();
+    es3_functions.glUseProgram(program);
+    fp_notify_use_program(program);
     current_context->program = program;
 }
 
+void glBindVertexArray(GLuint array) {
+    if(!current_context) return;
+    fp_flush_immediate_batch();
+    es3_functions.glBindVertexArray(array);
+    fp_set_bound_vao(array);
+}
+
 void glGetIntegerv(GLenum pname, GLint* data) {
-    LTW_ENTER("glGetIntegerv");
-    if(!current_context) { LTW_EXIT(); return; }
+    if(!current_context) return;
+    // 桌面固定管线状态查询：GLES 不支持这些 pname，必须用 LTW 跟踪值回答，
+    // 否则返回 0 会让 DS 的 OpenGlState.pop() 把 GL_TEXTURE_2D / alpha test /
+    // depthMask 等错误关闭（白水/白手臂根因）。
+    if(fp_query_fixed_state_int(pname, data)) return;
     switch (pname) {
         case GL_NUM_EXTENSIONS:
             es3_functions.glGetIntegerv(pname, data);
             (*data) += current_context->nextras;
-            LTW_DEBUG_PRINTF("GL_NUM_EXTENSIONS: %i", (*data));
             break;
         case GL_MAX_COLOR_ATTACHMENTS:
             *data = MAX_FBTARGETS;
-            LTW_EXIT();
             return;
         case GL_MAX_DRAW_BUFFERS:
             *data = current_context->max_drawbuffers;
@@ -943,7 +1065,6 @@ void glGetIntegerv(GLenum pname, GLint* data) {
             if(fp_get_matrix(pname, (GLfloat*)data)) break;
             es3_functions.glGetIntegerv(pname, data);
     }
-    LTW_EXIT();
 }
 
 void glGetQueryObjectiv( 	GLuint id,
@@ -965,10 +1086,12 @@ void glDepthRange(GLdouble nearVal,
 void glDeleteTextures(GLsizei n, const GLuint *textures) {
     if(!current_context) return;
     if(!textures) return;
+    fp_flush_immediate_batch();
     es3_functions.glDeleteTextures(n, textures);
     for(int i = 0; i < n; i++) {
         void* tracker = unordered_map_remove(current_context->texture_swztrack_map, (void*)textures[i]);
         if(tracker) mempool_free(current_context->swizzle_track_pool, tracker);
+        fp_notify_texture_delete(textures[i]);
     }
 }
 
@@ -1007,17 +1130,10 @@ void glTexBufferRangeARB(GLenum target, GLenum internalFormat, GLuint buffer, GL
 }
 
 static bool noerror;
-// GL error queue tracing. Was ON by default during the 1280 INVALID_ENUM
-// hunt; the hunt is over, so default OFF (the trace consumed the game's
-// own glGetError results and spammed stale-error messages). Enable with
-// the LTW_GLERR_TRACE env var when hunting regressions again.
-bool glerr_trace = false;
-_Thread_local const char* ltw_last_glfn = NULL;
 
 __attribute((constructor)) void init_noerror() {
     noerror = env_istrue("LIBGL_NOERROR");
     debug = env_istrue("LTW_DEBUG");
-    glerr_trace = env_istrue("LTW_GLERR_TRACE");
     never_flush_buffers = env_istrue_d("LTW_NEVER_FLUSH_BUFFERS", true);
     coherent_dynamic_storage = env_istrue_d("LTW_COHERENT_DYNAMIC_STORAGE", true);
     if(!noerror) LTW_ERROR_PRINTF("LTW will NOT ignore GL errors. This may break mods, consider yourself warned.");
@@ -1028,12 +1144,7 @@ __attribute((constructor)) void init_noerror() {
 
 GLenum glGetError() {
     if(noerror) return 0;
-    GLenum e = es3_functions.glGetError();
-    if(glerr_trace && e != GL_NO_ERROR) {
-        static unsigned int n = 0;
-        if((n++ & 0x3F) == 0) LTW_ERROR_PRINTF("LTW: glGetError -> 0x%x", (unsigned)e);
-    }
-    return e;
+    return es3_functions.glGetError();
 }
 
 void glDebugMessageControl( 	GLenum source,
@@ -1055,33 +1166,44 @@ void glTestIntercept(void) {
 // 增强关键函数的日志输出
 void glClear(GLbitfield mask) {
     if(!current_context) return;
-    GLTRACE_CALL(glClear, es3_functions.glClear(mask));
+    static bool warned_swap_hook = false;
+    if(fp_immediate_batch_pending() && !warned_swap_hook) {
+        warned_swap_hook = true;
+        LTW_ERROR_PRINTF("LTW: 帧首 glClear 时仍有即时模式批次未提交，"
+                         "说明 eglSwapBuffers 没有被 LTW 拦截；"
+                         "F3/HUD 文字可能一帧都显示不出来。");
+    }
+    fp_flush_immediate_batch();
+    es3_functions.glClear(mask);
 }
 
 void glClearColor(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha) {
     if(!current_context) return;
-    GLTRACE_CALL(glClearColor, es3_functions.glClearColor(red, green, blue, alpha));
+    es3_functions.glClearColor(red, green, blue, alpha);
 }
 
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
-    LTW_ENTER("glDrawArrays");
-    if(!current_context) { LTW_EXIT(); return; }
+    if(!current_context) return;
+    // 不冲刷批次：F3 每行的 drawRect（GL_QUADS 客户端数组）在行间即时绘制，
+    // 文字批次跨行继续攒，直到 popMatrix/帧末/其他冲刷点一次性提交。
+    // z-order 语义：矩形始终先于文字绘制，文字仍盖在矩形之上（与逐行
+    // 绘制一致）；矩阵/纹理/状态变化都会冲刷，批次不会跨绘制段。
     // 显示列表编译期间：录制快照，编译期不真正绘制
-    if(fp_dl_capture_client_draw(mode, first, count, false, 0, NULL)) { LTW_EXIT(); return; }
-    if(ltw_quads_draw_arrays(mode, first, count)) { LTW_EXIT(); return; }
-    if(fp_try_draw_arrays(mode, first, count)) { LTW_EXIT(); return; }
-    GLTRACE_CALL(glDrawArrays, current_context->fast_gl.glDrawArrays(mode, first, count));
-    LTW_EXIT();
+    if(fp_dl_capture_client_draw(mode, first, count, false, 0, NULL)) return;
+    // F3 背景矩形合批：命中则延后到 popMatrix/帧末一次提交
+    if(fp_try_queue_gui_rect(mode, first, count)) return;
+    if(ltw_quads_draw_arrays(mode, first, count)) return;
+    if(fp_try_draw_arrays(mode, first, count)) return;
+    current_context->fast_gl.glDrawArrays(mode, first, count);
 }
 
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
-    LTW_ENTER("glDrawElements");
-    if(!current_context) { LTW_EXIT(); return; }
-    if(fp_dl_capture_client_draw(mode, 0, count, true, type, indices)) { LTW_EXIT(); return; }
-    if(ltw_quads_draw_elements(mode, count, type, indices)) { LTW_EXIT(); return; }
-    if(fp_try_draw_elements(mode, count, type, indices)) { LTW_EXIT(); return; }
-    GLTRACE_CALL(glDrawElements, current_context->fast_gl.glDrawElements(mode, count, type, indices));
-    LTW_EXIT();
+    if(!current_context) return;
+    fp_flush_immediate_batch();
+    if(fp_dl_capture_client_draw(mode, 0, count, true, type, indices)) return;
+    if(ltw_quads_draw_elements(mode, count, type, indices)) return;
+    if(fp_try_draw_elements(mode, count, type, indices)) return;
+    current_context->fast_gl.glDrawElements(mode, count, type, indices);
 }
 
 void glLTWBeginBatchUpdate(void) {
