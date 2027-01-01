@@ -189,6 +189,13 @@ bool fp_try_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* i
 // 绑定/解绑固定管线默认 program（供 quads 等内部绘制路径在无 program 时使用）
 bool fp_bind_default_program(void);
 void fp_unbind_default_program(void);
+// 默认 program 粘性绑定：应用 glUseProgram 后同步实际绑定记录
+void fp_notify_use_program(GLuint program);
+// 应用绑定过 GL_ELEMENT_ARRAY_BUFFER（未绑定过时其 EAB 恒为 0，可跳过查询）
+void fp_notify_eab_bind(void);
+bool fp_app_eab_used(void);
+// 应用侧 generic attribute 调用后使 fp_vao 启用位图缓存失效
+void fp_invalidate_attr_cache(void);
 
 // 上传客户端数组到内部 VBO 并设置 attribute（在绘制前调用，count 为顶点数）。
 // GLES 3.x 禁止客户端数组指针，MC 1.12 的 glVertexPointer 传 CPU 指针，

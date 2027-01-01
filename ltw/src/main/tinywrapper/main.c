@@ -685,16 +685,19 @@ void glCompileShader(GLuint shader) {
     if(!current_context) return;
     es3_functions.glCompileShader(shader);
 }
+// 默认固定管线 program 采用粘性绑定（逻辑 program=0 时实际仍绑 fp_program），
+// 应用在逻辑无 program 时调用 glUniform 属于桌面 GL 的非法操作，直接忽略，
+// 避免误改默认 shader 的 uniform 而 CPU 缓存不知情。
 void glUniform1i(GLint location, GLint v0) {
-    if(!current_context) return;
+    if(!current_context || current_context->program == 0) return;
     es3_functions.glUniform1i(location, v0);
 }
 void glUniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3) {
-    if(!current_context) return;
+    if(!current_context || current_context->program == 0) return;
     es3_functions.glUniform4f(location, v0, v1, v2, v3);
 }
 void glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) {
-    if(!current_context) return;
+    if(!current_context || current_context->program == 0) return;
     es3_functions.glUniformMatrix4fv(location, count, transpose, value);
 }
 void glStencilOp(GLenum sfail, GLenum dpfail, GLenum dppass) {
@@ -751,26 +754,28 @@ void glVertexAttribDivisor(GLuint index, GLuint divisor) {
 }
 void glEnableVertexAttribArray(GLuint index) {
     if(!current_context) return;
+    fp_invalidate_attr_cache();
     es3_functions.glEnableVertexAttribArray(index);
 }
 void glDisableVertexAttribArray(GLuint index) {
     if(!current_context) return;
+    fp_invalidate_attr_cache();
     es3_functions.glDisableVertexAttribArray(index);
 }
 void glUniform2f(GLint location, GLfloat v0, GLfloat v1) {
-    if(!current_context) return;
+    if(!current_context || current_context->program == 0) return;
     es3_functions.glUniform2f(location, v0, v1);
 }
 void glUniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2) {
-    if(!current_context) return;
+    if(!current_context || current_context->program == 0) return;
     es3_functions.glUniform3f(location, v0, v1, v2);
 }
 void glUniform2fv(GLint location, GLsizei count, const GLfloat* value) {
-    if(!current_context) return;
+    if(!current_context || current_context->program == 0) return;
     es3_functions.glUniform2fv(location, count, value);
 }
 void glUniform3fv(GLint location, GLsizei count, const GLfloat* value) {
-    if(!current_context) return;
+    if(!current_context || current_context->program == 0) return;
     es3_functions.glUniform3fv(location, count, value);
 }
 GLint glGetUniformLocation(GLuint program, const GLchar* name) {
@@ -979,6 +984,7 @@ INTERNAL GLenum get_base_buffer_enum(int buffer_index) {
 void glBindBuffer(GLenum buffer, GLuint name) {
     if(!current_context) return;
     es3_functions.glBindBuffer(buffer, name);
+    if(buffer == GL_ELEMENT_ARRAY_BUFFER) fp_notify_eab_bind();
     int buffer_index = get_buffer_index(buffer);
     if(buffer_index == -1) return;
     current_context->bound_buffers[buffer_index] = name;
@@ -1006,6 +1012,7 @@ static basebuffer_binding_t* set_basebuffer(GLenum target, GLuint index, GLuint 
 void glBindBufferBase(GLenum target, GLuint index, GLuint buffer) {
     if(!current_context) return;
     es3_functions.glBindBufferBase(target, index, buffer);
+    if(target == GL_ELEMENT_ARRAY_BUFFER) fp_notify_eab_bind();
     basebuffer_binding_t * binding = set_basebuffer(target, index, buffer);
     if(!binding) return;
     binding->ranged = false;
@@ -1014,6 +1021,7 @@ void glBindBufferBase(GLenum target, GLuint index, GLuint buffer) {
 void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) {
     if(!current_context) return;
     es3_functions.glBindBufferRange(target, index, buffer, offset, size);
+    if(target == GL_ELEMENT_ARRAY_BUFFER) fp_notify_eab_bind();
     basebuffer_binding_t * binding = set_basebuffer(target, index, buffer);
     if(!binding) return;
     binding->ranged = true;
@@ -1025,6 +1033,7 @@ void glUseProgram(GLuint program) {
     if(!current_context) return;
     fp_flush_immediate_batch();
     es3_functions.glUseProgram(program);
+    fp_notify_use_program(program);
     current_context->program = program;
 }
 

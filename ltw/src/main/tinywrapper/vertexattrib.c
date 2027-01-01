@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include "simd_utils.h"
 #include "debug.h"
+#include "fixed_pipeline.h"
 
 // SIMD 优化的归一化函数（前向声明）
 static void normalize_4values(const float* src, float* dst, float scale_pos, float scale_neg);
@@ -278,6 +279,8 @@ void glVertexAttrib4Niv( 	GLuint index,
 }
 
 void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer) {
+    // 应用侧可能改到当前绑定的 fp_vao attribute 状态，使启用缓存失效
+    fp_invalidate_attr_cache();
     // 在初期，为了保持程序能运行，我们先直接调用底层的 GLES 函数
     es3_functions.glVertexAttribPointer(index, size, type, normalized, stride, pointer);
 }

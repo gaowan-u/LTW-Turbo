@@ -275,7 +275,10 @@ static void quads_draw_triangles(GLsizei quads, const uint32_t* indices, GLuint 
 
     GLsizei tri_count = quads * 6;
     GLint eab = 0;
-    es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eab);
+    // 应用从未绑定过 GL_ELEMENT_ARRAY_BUFFER 时其 EAB 恒为 0，无需每次
+    // draw 做一次同步 glGetIntegerv；绑定过的应用（mod/自定义渲染）仍走查询。
+    bool track_eab = fp_app_eab_used();
+    if(track_eab) es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eab);
 
     // 只在自定义 program 下记录（固定管线绘制每帧数百次，无条件打印会
     // 生成数 GB 日志且掩盖真正需要关注的自定义 shader 接管）。
@@ -397,7 +400,11 @@ static void quads_draw_triangles(GLsizei quads, const uint32_t* indices, GLuint 
     }
 
     // fp_unbind_default_program 已恢复应用 VAO，这里恢复它原来的 EAB 绑定。
-    es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)eab);
+    // 应用从未绑定过 EAB 且走默认固定管线（私有 fp_vao 保持绑定）时无需
+    // 还原 0：私有 VAO 的 EAB 状态应用不可见，下次 QUADS 直接复用。
+    // 自定义 program 路径仍在应用 VAO 上绘制，必须还原为 0。
+    if((!fp_bound || track_eab) && eab != (GLint)draw_ebo)
+        es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)eab);
 }
 
 // 确保展开用的可复用缓冲区容量足够
@@ -434,12 +441,12 @@ bool ltw_quads_draw_arrays(GLenum mode, GLint first, GLsizei count) {
     if(!ctx) return false;
 
     GLsizei quads = count >> 2;
-    if(!quads_ensure_expanded(quads)) return false;
     if(first == 0) {
         // first==0 走常驻模式索引缓冲（quads_draw_triangles 内），无需现场展开
         quads_draw_triangles(quads, NULL, 0, 0, 0, count, true);
         return true;
     }
+    if(!quads_ensure_expanded(quads)) return false;
     // 非索引路径的源索引就是 first..first+count-1，直接生成展开结果，
     // 免去临时数组的 malloc/展开两趟开销
     for(GLsizei q = 0; q < quads; q++) {

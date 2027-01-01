@@ -338,6 +338,14 @@ static const char* fp_fragment_shader_tpl =
 
 // ---- 内部状态 ----
 static GLuint fp_program = 0;
+// 实际绑定在 GL 上的 program。默认固定管线 program 采用“粘性”策略：
+// 固定管线绘制结束后不再 glUseProgram(0)，而是保持 fp_program 绑定，
+// 同时把 current_context->program（应用视角的逻辑值）恢复为 0；
+// 下一次固定管线绘制直接复用，省掉每次 draw 的两次 glUseProgram。
+static GLuint fp_actual_program = 0;
+// 应用是否曾绑定过 GL_ELEMENT_ARRAY_BUFFER。未绑定过时其 EAB 恒为 0，
+// QUADS 路径可免去每次 draw 的 GL_ELEMENT_ARRAY_BUFFER_BINDING 同步查询。
+static bool fp_app_eab_bound = false;
 static GLint fp_mvp_loc = -1;
 static GLint fp_tex_loc = -1;
 static GLint fp_usetex_loc = -1;
@@ -364,10 +372,17 @@ static GLuint fp_vbo_uv = 0;static GLuint fp_vao = 0;
 static GLuint fp_index_ebo = 0;
 static GLsizeiptr fp_index_ebo_cap = 0;
 static GLuint fp_saved_vao = 0;
-// 当前实际绑定的 VAO（CPU 跟踪，替代每次绘制前的 glGetIntegerv 同步查询）。
-// 内部所有 VAO 绑定走 fp_gl_bind_vao()，应用侧绑定经 glBindVertexArray
+// 当前实际绑定在 GL 上的 VAO（CPU 跟踪，替代每次绘制前的
+// glGetIntegerv(GL_VERTEX_ARRAY_BINDING) 同步查询）。内部所有 VAO 绑定
+// 走 fp_gl_bind_vao()（相同则跳过驱动调用），应用侧绑定经 glBindVertexArray
 // 包装器通知 fp_set_bound_vao()。
-static GLuint fp_app_vao = 0;
+static GLuint fp_bound_vao = 0;
+// fp_vao 的 attribute 启用位图缓存（bit = FP_ATTR_*）：连续同类绘制
+// （区块/矩形/文字）格式不变时跳过重复的 glEnable/DisableVertexAttribArray。
+// 任何应用侧 generic attribute 调用都会使缓存失效（fp_invalidate_attr_cache）。
+static unsigned fp_attr_mask = 0;
+static bool fp_attr_mask_valid = false;
+static bool fp_vao_active = false;
 // GL_PRIMITIVE_RESTART_FIXED_INDEX 是否已启用（CPU 跟踪，替代 glIsEnabled 查询）
 static bool fp_restart_enabled = false;
 static bool fp_init_done = false;
@@ -906,6 +921,9 @@ bool fp_query_fixed_state_int(GLenum pname, GLint* out) {
         case GL_DEPTH_WRITEMASK: *out = fp_depth_mask ? 1 : 0; return true;
         case GL_NORMALIZE:       *out = fp_normalize_enabled ? 1 : 0; return true;
         case GL_RESCALE_NORMAL:  *out = fp_rescale_normal_enabled ? 1 : 0; return true;
+        case GL_CURRENT_PROGRAM:
+            *out = current_context ? (GLint)current_context->program : 0;
+            return true;
         default: return false;
     }
 }
@@ -1187,8 +1205,49 @@ static void fp_ensure_program(void) {
 
 // 绑定 VAO 并同步 CPU 跟踪（替代绘制前的 glGetIntegerv(GL_VERTEX_ARRAY_BINDING)）
 static void fp_gl_bind_vao(GLuint vao) {
+    if(fp_bound_vao == vao) return;
     es3_functions.glBindVertexArray(vao);
-    fp_app_vao = vao;
+    fp_bound_vao = vao;
+}
+
+// 切换实际绑定的 program（CPU 跟踪，相同则跳过 glUseProgram）
+static void fp_raw_use_program(GLuint program) {
+    if(fp_actual_program == program) return;
+    es3_functions.glUseProgram(program);
+    fp_actual_program = program;
+}
+
+// 应用侧 glUseProgram 包装器调用：同步实际绑定记录
+void fp_notify_use_program(GLuint program) {
+    fp_actual_program = program;
+}
+
+// 应用侧 glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ...) 通知
+void fp_notify_eab_bind(void) {
+    fp_app_eab_bound = true;
+}
+
+bool fp_app_eab_used(void) {
+    return fp_app_eab_bound;
+}
+
+// 应用侧 generic attribute 调用（或内部绕过缓存的修改）后使缓存失效
+void fp_invalidate_attr_cache(void) {
+    fp_attr_mask_valid = false;
+}
+
+static void fp_attr_enable(GLuint index) {
+    unsigned bit = 1u << index;
+    if(fp_vao_active && fp_attr_mask_valid && (fp_attr_mask & bit)) return;
+    es3_functions.glEnableVertexAttribArray(index);
+    if(fp_vao_active) fp_attr_mask |= bit;
+}
+
+static void fp_attr_disable(GLuint index) {
+    unsigned bit = 1u << index;
+    if(fp_vao_active && fp_attr_mask_valid && !(fp_attr_mask & bit)) return;
+    es3_functions.glDisableVertexAttribArray(index);
+    if(fp_vao_active) fp_attr_mask &= ~bit;
 }
 
 // 提交即时模式顶点
@@ -1213,7 +1272,7 @@ static void fp_flush_immediate(void) {
 
     // 先保存应用绑定状态，并把 fp_vbo 绑定为当前 ARRAY_BUFFER，
     // glBufferData 操作的是"当前绑定的 buffer"，必须先绑定。
-    GLint old_vao = (GLint)fp_app_vao;
+    GLint old_vao = (GLint)fp_bound_vao;
     GLint old_array_buffer = current_context ? (GLint)current_context->bound_buffers[0] : 0;
     GLint old_program = current_context ? (GLint)current_context->program : 0;
     glBindBuffer(GL_ARRAY_BUFFER, fp_vbo);
@@ -1266,7 +1325,7 @@ static void fp_flush_immediate(void) {
 
     // 绑定默认 program + 属性（使用私有 VAO，避免污染应用绑定的 VAO）
     fp_gl_bind_vao(fp_vao);
-    es3_functions.glUseProgram(fp_program);
+    fp_raw_use_program(fp_program);
     if(current_context) current_context->program = fp_program;
     // 即时模式（GUI 文字/矩形）不带 unit1 坐标：禁用残留的 UV1 属性并
     // 关闭 lightmap 采样（含实体常量分支），防止文字被 lightmap 调制。
@@ -1288,6 +1347,8 @@ static void fp_flush_immediate(void) {
                                             (const void*)(3 * sizeof(GLfloat)));
         es3_functions.glVertexAttribPointer(FP_ATTR_UV, 2, GL_FLOAT, GL_FALSE, FP_VERTEX_BYTES,
                                             (const void*)(7 * sizeof(GLfloat)));
+        // 直接改写了 fp_vao 的 attribute 启用状态，缓存失效
+        fp_invalidate_attr_cache();
     }
 
     if(fp_submit_indexed && fp_submit_indices && fp_submit_index_count > 0) {
@@ -1321,8 +1382,11 @@ static void fp_flush_immediate(void) {
     // 否则显示列表合并路径会误以为自己的 VAO 仍处于绑定状态而跳过绑定，
     // 用应用侧 VAO（可能没有 EBO）执行 glDrawElements → GL_INVALID_OPERATION。
     dl_current_vao = (GLuint)old_vao;
-    if(old_program != (GLint)fp_program) {
-        es3_functions.glUseProgram((GLuint)old_program);
+    if(old_program == 0) {
+        // 默认 program 粘性保持：实际仍绑定 fp_program，只恢复逻辑 program=0
+        if(current_context) current_context->program = 0;
+    } else if(old_program != (GLint)fp_program) {
+        fp_raw_use_program((GLuint)old_program);
         if(current_context) current_context->program = (GLuint)old_program;
     }
 
@@ -1552,7 +1616,7 @@ bool fp_immediate_batch_pending(void) {
 
 // glBindVertexArray 包装器通知应用侧 VAO 绑定（CPU 跟踪，省驱动查询）
 void fp_set_bound_vao(GLuint vao) {
-    fp_app_vao = vao;
+    fp_bound_vao = vao;
 }
 
 // glEnable/glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX) 包装器通知，
@@ -1583,11 +1647,16 @@ void fp_init(void) {
     fp_color_loc = fp_alphafunc_loc = fp_alpharef_loc = fp_single_loc = -1;
     fp_normalmatrix_loc = fp_guilighting_loc = fp_guilight0_loc = fp_guilight1_loc = -1;
     fp_vbo = fp_vbo_pos = fp_vbo_color = fp_vbo_uv = fp_vao = 0;
+    fp_actual_program = 0;
+    fp_app_eab_bound = false;
+    fp_attr_mask = 0;
+    fp_attr_mask_valid = false;
+    fp_vao_active = false;
     fp_index_ebo = 0;
     fp_index_ebo_cap = 0;
     fp_batch_ebo = 0;
     fp_saved_vao = 0;
-    fp_app_vao = 0;
+    fp_bound_vao = 0;
     fp_restart_enabled = false;
     fp_uniforms_initialized = false;
     for(int m = 0; m < FP_MATRIX_COUNT; m++) {
@@ -2662,14 +2731,15 @@ bool fp_bind_default_program(void) {
     // unit0 绑定由 glBindTexture 包装器 CPU 维护；只有缓存失效（上下文重建、
     // 防御性入口）才向驱动查询，避免每个 draw 2 次同步 glGetIntegerv。
     if(!fp_bound_texture_valid) fp_refresh_bound_texture();
-    es3_functions.glUseProgram(fp_program);
+    fp_raw_use_program(fp_program);
     if(current_context) current_context->program = fp_program;
     // uniforms 由紧随其后的 fp_prepare_client_arrays() 在 attribute 状态确定后
     // 统一设置（uUseColor 依赖颜色数组启用情况），这里不再重复设置一遍。
 
     // 使用私有 VAO，避免污染应用绑定的 VAO 的 attribute 状态
-    fp_saved_vao = fp_app_vao;
+    fp_saved_vao = fp_bound_vao;
     if(fp_vao) fp_gl_bind_vao(fp_vao);
+    fp_vao_active = (fp_vao != 0);
     return true;
 }
 
@@ -2691,15 +2761,15 @@ static size_t fp_type_bytes(GLenum type) {
 // 把客户端交错数组上传到单个 VBO，并按各数组指针相对顶点指针的偏移
 // 设置 attribute（MC 1.12 的 Tessellator 用交错布局：stride 内依次是
 // 位置+纹理+颜色，glColorPointer/glTexCoordPointer 的指针指向块内偏移）。
-static void fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
-    if(!fp_client_vertex_enabled || fp_client_vertex_size <= 0 || !fp_client_vertex_ptr) return;
+static bool fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
+    if(!fp_client_vertex_enabled || fp_client_vertex_size <= 0 || !fp_client_vertex_ptr) return false;
     // ABO 绑定由 glBindBuffer 包装器（含内部绑定）统一维护，无需驱动查询
     GLint old_abo = current_context ? (GLint)current_context->bound_buffers[0] : 0;
 
     size_t tsize = fp_type_bytes(fp_client_vertex_type);
     size_t vsize = fp_client_vertex_stride ? (size_t)fp_client_vertex_stride
                                            : (size_t)fp_client_vertex_size * tsize;
-    if(vsize == 0 || (size_t)count > (size_t)FP_MAX_VERTICES) return;
+    if(vsize == 0 || (size_t)count > (size_t)FP_MAX_VERTICES) return false;
 
     // 一次上传整个交错数组
     glBindBuffer(GL_ARRAY_BUFFER, fp_vbo);
@@ -2741,7 +2811,7 @@ static void fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
 
     // 位置 attribute：offset 0
     {
-        es3_functions.glEnableVertexAttribArray(FP_ATTR_POS);
+        fp_attr_enable(FP_ATTR_POS);
         es3_functions.glVertexAttribPointer(FP_ATTR_POS, fp_client_vertex_size, fp_client_vertex_type,
                                             GL_FALSE, fp_client_vertex_stride, NULL);
 
@@ -2749,31 +2819,31 @@ static void fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
         if(fp_client_texcoord_enabled && fp_client_texcoord_size > 0 && fp_client_texcoord_ptr) {
             ptrdiff_t off = (intptr_t)fp_client_texcoord_ptr - (intptr_t)fp_client_vertex_ptr;
             if(off >= 0 && (size_t)off < vsize) {
-                es3_functions.glEnableVertexAttribArray(FP_ATTR_UV);
+                fp_attr_enable(FP_ATTR_UV);
                 es3_functions.glVertexAttribPointer(FP_ATTR_UV, fp_client_texcoord_size, fp_client_texcoord_type,
                                                     GL_FALSE, fp_client_vertex_stride, (const void*)off);
             } else {
-                es3_functions.glDisableVertexAttribArray(FP_ATTR_UV);
+                fp_attr_disable(FP_ATTR_UV);
             }
         } else {
-            es3_functions.glDisableVertexAttribArray(FP_ATTR_UV);
+            fp_attr_disable(FP_ATTR_UV);
         }
         // 颜色 attribute：偏移 = color 指针 - 顶点指针
         fp_client_color_active = (fp_client_color_enabled && fp_client_color_size > 0 && fp_client_color_ptr);
         if(fp_client_color_active) {
             ptrdiff_t off = (intptr_t)fp_client_color_ptr - (intptr_t)fp_client_vertex_ptr;
             if(off >= 0 && (size_t)off < vsize) {
-                es3_functions.glEnableVertexAttribArray(FP_ATTR_COLOR);
+                fp_attr_enable(FP_ATTR_COLOR);
                 es3_functions.glVertexAttribPointer(FP_ATTR_COLOR, fp_client_color_size, fp_client_color_type,
                                                     GL_TRUE, fp_client_vertex_stride, (const void*)off);
             } else {
                 fp_client_color_active = false;
-                es3_functions.glDisableVertexAttribArray(FP_ATTR_COLOR);
+                fp_attr_disable(FP_ATTR_COLOR);
             }
         } else {
-            es3_functions.glDisableVertexAttribArray(FP_ATTR_COLOR);
+            fp_attr_disable(FP_ATTR_COLOR);
         }
-        es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
+        fp_attr_disable(FP_ATTR_NORMAL);
         // 法线布局：ITEM 28B（offset 24）或 OLDMODEL 24B（offset 20），
         // 必须与顶点同 stride 交错；只在本笔确认为 GUI 物品光照时绑定。
         if(fp_gui_item_shading_active && fp_client_normal_enabled &&
@@ -2787,7 +2857,7 @@ static void fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
                                        ? (size_t)fp_client_normal_stride : vsize;
             if(normal_off >= 0 && normal_stride <= vsize &&
                (size_t)normal_off + 3 <= normal_stride) {
-                es3_functions.glEnableVertexAttribArray(FP_ATTR_NORMAL);
+                fp_attr_enable(FP_ATTR_NORMAL);
                 es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, GL_BYTE, GL_TRUE,
                                                     fp_client_normal_stride,
                                                     (const void*)(intptr_t)normal_off);
@@ -2840,7 +2910,7 @@ static void fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
                     LTW_ERROR_PRINTF("[LMT] t1stale (uv1_touched=0, snapshot skipped)");
             }
         }
-        es3_functions.glDisableVertexAttribArray(FP_ATTR_UV1);
+        fp_attr_disable(FP_ATTR_UV1);
         fp_client_uv1_active = false;
         if(uv1_touched && fp_client_texcoord1_ptr &&
            (fp_client_texcoord1_type == GL_SHORT ||
@@ -2855,7 +2925,7 @@ static void fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
             if(uv1off >= 0 && (size_t)uv1off + uv1bytes <= vsize) {
                 GLsizei uv1stride = fp_client_vertex_stride
                                         ? fp_client_vertex_stride : (GLsizei)vsize;
-                es3_functions.glEnableVertexAttribArray(FP_ATTR_UV1);
+                fp_attr_enable(FP_ATTR_UV1);
                 es3_functions.glVertexAttribPointer(FP_ATTR_UV1,
                                                     fp_client_texcoord1_size,
                                                     fp_client_texcoord1_type, GL_FALSE,
@@ -2866,6 +2936,7 @@ static void fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
     }
 
     glBindBuffer(GL_ARRAY_BUFFER, (GLuint)old_abo);
+    return true;
 }
 
 // 供 quads 路径判断：当前是否有可用固定管线客户端数组（兼容 shader 需要上传）
@@ -3051,7 +3122,7 @@ bool fp_prepare_client_arrays(GLsizei count) {
     }
     fp_gui_item_shading_active = (looks_item || looks_model) && standard_lighting;
     if(looks_item || looks_model) fp_trace_gui_item(count, orthographic, standard_lighting);
-    es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
+    fp_attr_disable(FP_ATTR_NORMAL);
 
     // MathCode: [FMT] 验证探针——格式签名 + unit1 快照决策。
     // 关注小绘制（实体/物品/方块类，<512 顶点，排除 count=4 的 GUI 矩形）：
@@ -3087,9 +3158,10 @@ bool fp_prepare_client_arrays(GLsizei count) {
     // 设置时未绑定（pointer 是 CPU 地址）→ 拷贝到 fp_vbo；设置时已绑定
     // （pointer 是 VBO 偏移）→ 直通。不能用绘制时的当前绑定判断（应用
     // 可能在 glVertexPointer 之后绑定/解绑了 ARRAY_BUFFER 做别的事）。
+    bool attrs_prepared = false;
     if(fp_client_vertex_abo == 0) {
         fp_draw_nofarclip = fp_is_end_sky_quad(count);
-        fp_upload_client_arrays(count, uv1_touched);
+        attrs_prepared = fp_upload_client_arrays(count, uv1_touched);
     } else {
         // VBO 路径：pointer 是偏移，直通（必须先绑定对应的 VBO，偏移才有效）。
         // 应用在 glVertexPointer 时绑定了 VBO（fp_client_*_abo），绘制时当前
@@ -3098,7 +3170,7 @@ bool fp_prepare_client_arrays(GLsizei count) {
         GLint vbo = fp_client_vertex_abo ? fp_client_vertex_abo : old_abo;
         if(vbo != old_abo) glBindBuffer(GL_ARRAY_BUFFER, (GLuint)vbo);
         if(fp_client_vertex_enabled && fp_client_vertex_size > 0) {
-            es3_functions.glEnableVertexAttribArray(FP_ATTR_POS);
+            fp_attr_enable(FP_ATTR_POS);
             es3_functions.glVertexAttribPointer(FP_ATTR_POS, fp_client_vertex_size, fp_client_vertex_type,
                                                 GL_FALSE, fp_client_vertex_stride, fp_client_vertex_ptr);
         }
@@ -3107,12 +3179,12 @@ bool fp_prepare_client_arrays(GLsizei count) {
         if(cbo != old_abo) glBindBuffer(GL_ARRAY_BUFFER, (GLuint)cbo);
         if(fp_client_color_enabled && fp_client_color_size > 0) {
             fp_client_color_active = true;
-            es3_functions.glEnableVertexAttribArray(FP_ATTR_COLOR);
+            fp_attr_enable(FP_ATTR_COLOR);
             es3_functions.glVertexAttribPointer(FP_ATTR_COLOR, fp_client_color_size, fp_client_color_type,
                                                 GL_TRUE, fp_client_color_stride, fp_client_color_ptr);
         } else {
             fp_client_color_active = false;
-            es3_functions.glDisableVertexAttribArray(FP_ATTR_COLOR);
+            fp_attr_disable(FP_ATTR_COLOR);
         }
         GLint nbo = fp_client_normal_abo ? fp_client_normal_abo : old_abo;
         if(nbo != cbo) glBindBuffer(GL_ARRAY_BUFFER, (GLuint)nbo);
@@ -3123,23 +3195,23 @@ bool fp_prepare_client_arrays(GLsizei count) {
            (intptr_t)fp_client_normal_ptr >= 0 &&
            (size_t)(intptr_t)fp_client_normal_ptr + 3 <=
                (size_t)fp_client_normal_stride) {
-            es3_functions.glEnableVertexAttribArray(FP_ATTR_NORMAL);
+            fp_attr_enable(FP_ATTR_NORMAL);
             es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, GL_BYTE, GL_TRUE,
                                                 fp_client_normal_stride,
                                                 fp_client_normal_ptr);
         } else {
-            es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
+            fp_attr_disable(FP_ATTR_NORMAL);
         }
         if(nbo != cbo) glBindBuffer(GL_ARRAY_BUFFER, (GLuint)cbo);
         if(cbo != old_abo) glBindBuffer(GL_ARRAY_BUFFER, (GLuint)old_abo);
         GLint ubo = fp_client_texcoord_abo ? fp_client_texcoord_abo : old_abo;
         if(ubo != old_abo) glBindBuffer(GL_ARRAY_BUFFER, (GLuint)ubo);
         if(fp_client_texcoord_enabled && fp_client_texcoord_size > 0) {
-            es3_functions.glEnableVertexAttribArray(FP_ATTR_UV);
+            fp_attr_enable(FP_ATTR_UV);
             es3_functions.glVertexAttribPointer(FP_ATTR_UV, fp_client_texcoord_size, fp_client_texcoord_type,
                                                 GL_FALSE, fp_client_texcoord_stride, fp_client_texcoord_ptr);
         } else {
-            es3_functions.glDisableVertexAttribArray(FP_ATTR_UV);
+            fp_attr_disable(FP_ATTR_UV);
         }
         if(ubo != old_abo) glBindBuffer(GL_ARRAY_BUFFER, (GLuint)old_abo);
         // unit1（光照贴图）坐标：与 unit0 UV 同缓冲（交错布局），各自绑定
@@ -3166,16 +3238,17 @@ bool fp_prepare_client_arrays(GLsizei count) {
            (v1off > 0 || (v1off == 0 && fp_client_texcoord1_abo != 0)) &&
            v1stride > 0 &&
            (size_t)v1off + v1stride <= (size_t)count * v1stride) {
-            es3_functions.glEnableVertexAttribArray(FP_ATTR_UV1);
+            fp_attr_enable(FP_ATTR_UV1);
             es3_functions.glVertexAttribPointer(FP_ATTR_UV1, fp_client_texcoord1_size,
                                                 fp_client_texcoord1_type, GL_FALSE,
                                                 fp_client_texcoord1_stride, fp_client_texcoord1_ptr);
             fp_client_uv1_active = true;
         } else {
-            es3_functions.glDisableVertexAttribArray(FP_ATTR_UV1);
+            fp_attr_disable(FP_ATTR_UV1);
             fp_client_uv1_active = false;
         }
         if(v1bo != old_abo) glBindBuffer(GL_ARRAY_BUFFER, (GLuint)old_abo);
+        attrs_prepared = (fp_client_vertex_enabled && fp_client_vertex_size > 0);
     }
     // MathCode 2026-09-28 手持/掉落物亮度根因修复(#2)——Tessellator 物品路径
     // 无顶点 UV1（ITEM 格式）也不在 DL 回放段，靠 mc2f（ItemRenderer.setLightmap
@@ -3307,6 +3380,10 @@ bool fp_prepare_client_arrays(GLsizei count) {
                          current_context ? (unsigned)current_context->program : 0u,
                          (int)ltw_tex_trace_frame);
     }
+    if(fp_vao_active) {
+        if(attrs_prepared) fp_attr_mask_valid = true;
+        else fp_invalidate_attr_cache();
+    }
     return true;
 }
 
@@ -3314,11 +3391,15 @@ void fp_unbind_default_program(void) {
     if(!fp_program) return;
     // unit0 绑定在绑定阶段从未被改写（fp_bound_texture 即 unit0 当前绑定，
     // 由 glBindTexture 包装器 CPU 维护），无需恢复纹理状态
+    // 应用 VAO 非 0 时恢复它；为 0 时保持私有 fp_vao 绑定（固定管线
+    // 连续绘制零 VAO 切换），应用调用 glBindVertexArray 时会同步覆盖。
     if(fp_saved_vao != 0) fp_gl_bind_vao(fp_saved_vao);
-    // 与 fp_flush_immediate 同理：恢复应用 VAO 后同步内部跟踪值，
-    // 避免显示列表合并路径基于过期值跳过自己的 VAO 绑定。
-    dl_current_vao = (GLuint)fp_saved_vao;
-    es3_functions.glUseProgram(0);
+    // 同步实际绑定值，避免显示列表合并路径基于过期值跳过自己的 VAO 绑定。
+    dl_current_vao = fp_bound_vao;
+    fp_vao_active = false;
+    // 默认 program 粘性保持：应用视角的 program 回到 0，实际仍绑 fp_program，
+    // 下一次固定管线绘制无需再 glUseProgram；应用调用 glUseProgram 时
+    // main.c 包装器会真实切换并同步 fp_actual_program。
     if(current_context) current_context->program = 0;
 }
 
@@ -3368,11 +3449,12 @@ static bool fp_try_compat_program_draw(GLenum mode, GLint first, GLsizei count,
     if(indexed) es3_functions.glDrawElements(mode, count, type, indices);
     else        es3_functions.glDrawArrays(mode, first, count);
 
-    es3_functions.glDisableVertexAttribArray(FP_ATTR_POS);
-    es3_functions.glDisableVertexAttribArray(FP_ATTR_UV);
-    es3_functions.glDisableVertexAttribArray(FP_ATTR_COLOR);
-    es3_functions.glDisableVertexAttribArray(FP_ATTR_UV1);
-    es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
+    fp_attr_disable(FP_ATTR_POS);
+    fp_attr_disable(FP_ATTR_UV);
+    fp_attr_disable(FP_ATTR_COLOR);
+    fp_attr_disable(FP_ATTR_UV1);
+    fp_attr_disable(FP_ATTR_NORMAL);
+    fp_invalidate_attr_cache();
     return true;
 }
 
@@ -3416,7 +3498,7 @@ void fp_clear_const_from_draw(void) {
         fp_const_from_draw = false;
         fp_lightmap_const_active = false;
     }
-    es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
+    fp_attr_disable(FP_ATTR_NORMAL);
     fp_end_gui_item_shading();
 }
 
@@ -3427,8 +3509,11 @@ bool fp_try_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* i
     // GL_ELEMENT_ARRAY_BUFFER 绑定属于 VAO：必须在切到私有 fp_vao 之前
     // 记录应用的 EBO（可能为 0=客户端索引），切过去后重新绑定，否则
     // indices 会被当作 fp_vao 里残留 EBO 的偏移，画出垃圾几何。
+    // 应用从未绑定过 EBO 时其逻辑 EAB 恒为 0（实际可能残留 LTW 内部 EBO），
+    // 跳过同步查询；绑定过的应用仍查询驱动真值。
     GLint eab = 0;
-    es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eab);
+    if(fp_app_eab_bound)
+        es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eab);
     if(!fp_bind_default_program()) return false;
     if(eab == 0) {
         // GLES 禁止客户端索引指针（桌面 GL 1.x 允许）：无 EBO 时直接把
@@ -3938,9 +4023,12 @@ void fp_frame_reset_lightmap(void) {
 static bool fp_begin_dl_replay(void) {
     fp_ensure_program();
     if(!fp_program || !fp_vao) return false;
-    es3_functions.glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &dl_saved_vao);
-    es3_functions.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &dl_saved_abo);
-    es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &dl_saved_eab);
+    dl_saved_vao = (GLint)fp_bound_vao;
+    dl_saved_abo = current_context ? (GLint)current_context->bound_buffers[0] : 0;
+    if(fp_app_eab_bound)
+        es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &dl_saved_eab);
+    else
+        dl_saved_eab = 0;
     dl_saved_program = current_context ? (GLint)current_context->program : 0;
 
     // 固定管线只消费 unit0 的纹理；先记录应用的活动单元与 unit0 绑定
@@ -4010,9 +4098,10 @@ static bool fp_begin_dl_replay(void) {
                          fp_is_orthographic_projection() ? 1 : 0);
     }
 
-    es3_functions.glUseProgram(fp_program);
+    fp_raw_use_program(fp_program);
     if(current_context) current_context->program = fp_program;
     fp_gl_bind_vao(fp_vao);
+    fp_invalidate_attr_cache();
     dl_current_vao = fp_vao;
     dl_replay_dirty = true;
     dl_last_uuse_color = !fp_client_color_active; // 强制首次缓存绘制重设 uUseColor
@@ -4067,10 +4156,14 @@ static void fp_end_dl_replay(void) {
     dl_current_vao = (GLuint)dl_saved_vao;
     es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)dl_saved_eab);
     glBindBuffer(GL_ARRAY_BUFFER, (GLuint)dl_saved_abo);
-    if((GLint)fp_program != dl_saved_program) {
-        es3_functions.glUseProgram((GLuint)dl_saved_program);
+    if(dl_saved_program == 0) {
+        // 默认 program 粘性保持：实际仍绑 fp_program，逻辑 program 回到 0
+        if(current_context) current_context->program = 0;
+    } else if((GLint)fp_program != dl_saved_program) {
+        fp_raw_use_program((GLuint)dl_saved_program);
         if(current_context) current_context->program = (GLuint)dl_saved_program;
     }
+    fp_invalidate_attr_cache();
     // MathCode: 2026-08-11 GUI 灰色修复——实体段结束必须清除常量 lightmap，
     // 否则 const_active 残留到 GUI 矩形（客户端数组绘制，touched=0 无 uv1），
     // uselightmap 落到 const 分支（2）→ GUI 整体被 lightmap 调制变灰。
