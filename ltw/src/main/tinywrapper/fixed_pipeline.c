@@ -539,6 +539,9 @@ static GLfloat fp_alpha_ref = 0.0f;
 static bool fp_depth_mask = true;
 static bool fp_normalize_enabled = false;
 static bool fp_rescale_normal_enabled = false;
+// 箭矢满亮开关（config.json arrowFullBright，默认关）：开启后 RenderArrow 这类
+// 无顶点 lightmap 的 POSITION_TEX 绘制使用 (240,240) 而不是当前实体光照。
+static bool fp_arrow_full_bright = false;
 // 混合状态 CPU 跟踪：GL_BLEND 开关 + blend func。桌面 GL 默认 blend func
 // 是 (ONE, ZERO)；MC 的 GlStateManager 总在 enableBlend 前显式设置，
 // 这里主要用于批次快照的对比/应用/恢复。
@@ -878,6 +881,24 @@ static bool fp_is_orthographic_projection(void) {
                                                [fp_matrix_top[FP_MATRIX_PROJECTION]];
     return fabsf(projection[11]) < 1.0e-5f &&
            fabsf(projection[15] - 1.0f) < 1.0e-5f;
+}
+
+// MC 1.12.2 RenderArrow：POSITION_TEX（pos@0 + uv@12，stride 20，无颜色/法线/
+// unit1 数组），绘制前 enableRescaleNormal，亮度由 RenderManager 在 doRender
+// 前设置的 unit1 粘性 lightmap 坐标决定。太阳/月亮/世界边界也用 POSITION_TEX，
+// 但不启用 GL_RESCALE_NORMAL，用该标志区分，避免被夜间 lightmap 压暗。
+static bool fp_is_arrow_pos_tex_draw(bool orthographic) {
+    if(orthographic || !fp_rescale_normal_enabled || !fp_texture_enabled[0]) return false;
+    if(!fp_client_vertex_enabled || !fp_client_texcoord_enabled) return false;
+    if(fp_client_color_enabled || fp_client_normal_enabled) return false;
+    if(fp_client_vertex_size != 3 || fp_client_vertex_type != GL_FLOAT ||
+       fp_client_vertex_stride != 20) return false;
+    if(fp_client_texcoord_size != 2 || fp_client_texcoord_type != GL_FLOAT ||
+       fp_client_texcoord_stride != 20) return false;
+    if(fp_client_vertex_abo != fp_client_texcoord_abo) return false;
+    if(fp_client_vertex_abo == 0 && (!fp_client_vertex_ptr || !fp_client_texcoord_ptr))
+        return false;
+    return (intptr_t)fp_client_texcoord_ptr - (intptr_t)fp_client_vertex_ptr == 12;
 }
 
 static bool fp_gui_standard_lighting(void) {
@@ -1977,6 +1998,12 @@ void fp_init(void) {
         // 合并路径每次绘制前强制绑定自己的 VAO+EBO，并修复内部 VAO 跟踪被
         // 即时模式/默认 program 路径解绑后不同步的问题；默认保持开启。
         dl_merge_enabled = ltw_config_get_bool("dlMerge", true);
+    }
+    if(getenv("LTW_ARROW_FULLBRIGHT")) {
+        fp_arrow_full_bright = env_istrue("LTW_ARROW_FULLBRIGHT");
+    } else {
+        ltw_config_init();
+        fp_arrow_full_bright = ltw_config_get_bool("arrowFullBright", false);
     }
     fp_init_done = false;
     fp_program = 0;
@@ -4691,6 +4718,33 @@ bool fp_prepare_client_arrays(GLsizei count) {
                                  (int)count, px[0], px[1], px[2], px[3],
                                  (unsigned)fp_bound_texture1);
             }
+        }
+#endif
+    }
+    if(!fp_client_uv1_active && !fp_lightmap_const_active && !uv1_touched &&
+       fp_bound_texture1 != 0 && !ortho_proj && fp_cur_lm_valid &&
+       fp_is_arrow_pos_tex_draw(ortho_proj)) {
+        // RenderArrow 没有顶点 unit1 坐标：桌面固定管线用 RenderManager 在
+        // renderEntityStatic 里 glMultiTexCoord2f(GL_TEXTURE1) 留下的粘性坐标
+        // 采样 lightmap。这里消费同一镜像（fp_cur_lm_uv），默认随实体变暗；
+        // arrowFullBright 开启时强制满亮，作为夜间找箭的可选增强。
+        if(fp_arrow_full_bright) {
+            fp_last_lightmap_uv_snap[0] = 240.0f / 16.0f;
+            fp_last_lightmap_uv_snap[1] = 240.0f / 16.0f;
+        } else {
+            fp_last_lightmap_uv_snap[0] = fp_cur_lm_uv[0] / 16.0f;
+            fp_last_lightmap_uv_snap[1] = fp_cur_lm_uv[1] / 16.0f;
+        }
+        fp_last_lightmap_uv_valid = true;
+        fp_lightmap_const_active = true;
+        fp_const_from_draw = true;
+#if LTW_ENABLE_PROBES
+        if(ltw_lightmap_trace) {
+            static int arrow_lm_log = 0;
+            if(arrow_lm_log++ < 20)
+                LTW_ERROR_PRINTF("[LMT] draw_const_arrow uv=[%.3f %.3f] fullbright=%d",
+                                 fp_last_lightmap_uv_snap[0], fp_last_lightmap_uv_snap[1],
+                                 fp_arrow_full_bright ? 1 : 0);
         }
 #endif
     }

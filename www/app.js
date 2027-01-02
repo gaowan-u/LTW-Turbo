@@ -198,6 +198,7 @@ const SETTINGS=[
  {title:'渲染',items:[
   {type:'select',key:'backend',label:'渲染后端',options:['GLES','Vulkan'],def:0,disable:[1]},
   {type:'switch',key:'dlMerge',label:'显示列表整表合并',def:true},
+  {type:'switch',key:'arrowFullBright',label:'箭矢满亮',def:false},
   {type:'action',key:'sharedConfig',label:'立即写入共享配置',status:'lab'}]},
  {title:'缓存',items:[
   {type:'slider',key:'cache',label:'着色器缓存大小',min:64,max:1024,step:64,def:512,unit:' MiB',status:'off'},
@@ -217,6 +218,7 @@ const CONFIG_RULES={
   cache:{t:'int',min:64,max:1024},
   preheat:{t:'bool'},
   dlMerge:{t:'bool'},
+  arrowFullBright:{t:'bool'},
   plan:{t:'int',min:0,max:1},
   backDirect:{t:'bool'}
 };
