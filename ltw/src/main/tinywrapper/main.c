@@ -438,17 +438,16 @@ const GLubyte* glGetString(GLenum name) {
     if(!current_context) return NULL;
     switch(name) {
         case GL_VERSION:
-            const GLubyte* realVersion = es3_functions.glGetString(GL_VERSION);
-            if (!realVersion) return NULL;
-            static char buf[128];
-            snprintf(buf, sizeof(buf), "%s LTW-Turbo", realVersion);
-            return (const GLubyte*)buf;
+            // 桌面 GL 版本字符串必须以数字版本号开头（major.minor[.release]），
+            // 空格后才是厂商信息。不能直接暴露底层的 "OpenGL ES x.y ..."，
+            // 否则 Cleanroom/Kirino 和 Iris 的版本解析器会直接报错。
+            // 这里声明本层实际模拟的桌面 GL 3.3 特性级别；真实驱动名仍由
+            // GL_RENDERER 返回，便于调试。
+            return (const GLubyte*)"3.3.0 LTW-Turbo";
         case GL_SHADING_LANGUAGE_VERSION:
-            const GLubyte* realShadingVer = es3_functions.glGetString(GL_SHADING_LANGUAGE_VERSION);
-            if (!realShadingVer) return NULL;
-            static char buf2[128];
-            snprintf(buf2, sizeof(buf2), "%s LTW-Turbo", realShadingVer);
-            return (const GLubyte*)buf2;
+            // 桌面 GLSL 版本号 minor 固定两位；与 shader_wrapper 优化器的
+            // 目标版本 460 保持一致，避免 Iris/OptiFine 解析失败。
+            return (const GLubyte*)"4.60 LTW-Turbo";
         case GL_VENDOR:
             return (const GLubyte*)"MathCode";
         case GL_EXTENSIONS:
