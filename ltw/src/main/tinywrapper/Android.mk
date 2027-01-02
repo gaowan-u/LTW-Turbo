@@ -422,5 +422,9 @@ LOCAL_STATIC_LIBRARIES := glsl_optimizer
 LOCAL_LDFLAGS := -ffunction-sections -fdata-sections -Wl,--version-script=$(LOCAL_PATH)/version.script
 # Comment for debugging
 LOCAL_LDFLAGS += -flto -Wl,--gc-sections
+# 诊断探针默认不编译；排查问题时 ndk-build LTW_DEBUG_PROBES=1 启用（见 ltw_probes.h）
+ifeq ($(LTW_DEBUG_PROBES),1)
+LOCAL_CFLAGS += -DLTW_ENABLE_PROBES=1
+endif
 LOCAL_LDLIBS := -llog -lEGL
 include $(BUILD_SHARED_LIBRARY)

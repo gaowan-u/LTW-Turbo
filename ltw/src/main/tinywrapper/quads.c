@@ -282,12 +282,14 @@ static void quads_draw_triangles(GLsizei quads, const uint32_t* indices, GLuint 
 
     // 只在自定义 program 下记录（固定管线绘制每帧数百次，无条件打印会
     // 生成数 GB 日志且掩盖真正需要关注的自定义 shader 接管）。
+#if LTW_ENABLE_PROBES
     if(ltw_tex_trace && ctx->program != 0) {
         LTW_ERROR_PRINTF("[GTR] quads pre prog=%u quads=%d client=%d f%d",
                          (unsigned)ctx->program,
                          (int)quads, client_arrays ? 1 : 0,
                          (int)fp_tex_trace_seq());
     }
+#endif
     // 无 program 时用固定管线默认 shader（MC 1.12 GUI 的 QUADS 即时模式路径）；
     // 应用绑定了自定义 program（如 DS 的 DROPS/AURORA/FROST shader）时绝不能
     // 覆盖成默认 shader：保留应用 program/VAO/attributes，只把 QUADS 展开成

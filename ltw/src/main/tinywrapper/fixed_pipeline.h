@@ -20,6 +20,7 @@
 #include <GLES3/gl3.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include "ltw_probes.h"
 
 // GLES3/gl3.h 不含 GLdouble（桌面 GL 类型）。仓库 GL/gl.h 定义了它；
 // 若两者都包含会重复 typedef，这里用宏守卫保证只定义一次。
@@ -115,9 +116,11 @@ void fp_texcoord_pointer(GLint size, GLenum type, GLsizei stride, const void* po
 void fp_note_vbo_upload(GLuint abo, GLintptr offset, GLsizeiptr size, const void* data);
 // 缓冲内容被替换/删除时使 CPU 上传缓存失效（避免 UV1 快照解引用旧指针）
 void fp_invalidate_vbo_upload(GLuint abo);
+#if LTW_ENABLE_PROBES
 extern bool ltw_lightmap_trace;
 extern bool ltw_tex_trace;
 unsigned fp_tex_trace_seq(void);
+#endif
 extern float fp_multi_lm_uv[2];
 extern bool fp_multi_lm_valid;
 extern float fp_cur_lm_uv[2];

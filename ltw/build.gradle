@@ -15,7 +15,7 @@ android {
         }
         externalNativeBuild {
             ndkBuild {
-                arguments '-j24'
+                arguments '-j24', "LTW_DEBUG_PROBES=${System.getenv('LTW_DEBUG_PROBES') == '1' ? '1' : '0'}"
             }
         }
     }

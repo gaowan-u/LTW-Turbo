@@ -35,7 +35,9 @@
 #endif
 
 #define SHADER_CACHE_SIZE 256
+#if LTW_ENABLE_PROBES
 #define SHADER_CACHE_STATS 1
+#endif
 #define SHADER_CACHE_MAX_MEMORY (32 * 1024 * 1024) // 32MB 最大内存限制
 
 // 获取高精度时间戳（跨平台兼容）
@@ -74,8 +76,10 @@ typedef struct {
 
 static shader_cache_entry_t shader_cache[SHADER_CACHE_SIZE] = {0};
 static int shader_cache_count = 0;
+#ifdef SHADER_CACHE_STATS
 static uint64_t cache_hits = 0;
 static uint64_t cache_misses = 0;
+#endif
 static size_t cache_total_memory = 0;
 
 static inline size_t hash_string(const char* str) {
@@ -103,11 +107,15 @@ static GLchar* cache_lookup(size_t hash1, size_t hash2, GLenum shader_type, GLin
             e->optimized_source != NULL) {
             e->access_count++;
             e->last_access = get_timestamp();
+#ifdef SHADER_CACHE_STATS
             cache_hits++;
+#endif
             return e->optimized_source;
         }
     }
+#ifdef SHADER_CACHE_STATS
     cache_misses++;
+#endif
     return NULL;
 }
 

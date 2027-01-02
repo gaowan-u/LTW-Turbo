@@ -229,6 +229,7 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint *p
 void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *data) {
     if(!current_context) return;
     fp_flush_immediate_batch();
+#if LTW_ENABLE_PROBES
     // MathCode: 云黑闪诊断——OptiFine 可能走 TexImage2D 重传 lightmap
     if(width == 16 && height == 16 && data != NULL && level == 0 &&
        ltw_config_get_bool("lightmapTrace", false)) {
@@ -237,6 +238,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei widt
                          format, type, (unsigned)internalformat,
                          p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
     }
+#endif
     if (isProxyTexture(target)) {
         current_context->proxy_width = ((width<<level)>current_context->maxTextureSize)?0:width;
         current_context->proxy_height = ((height<<level)>current_context->maxTextureSize)?0:height;
@@ -1158,9 +1160,11 @@ void glDebugMessageControl( 	GLenum source,
 
 // 测试拦截函数 - 用于验证LTW拦截功能
 void glTestIntercept(void) {
+#if LTW_ENABLE_PROBES
     LTW_ERROR_PRINTF("LTW INTERCEPT SUCCESS: glTestIntercept called - LTW is actively intercepting OpenGL calls!");
     LTW_ERROR_PRINTF("LTW STATUS: Interception layer is working correctly");
     LTW_ERROR_PRINTF("LTW DEBUG: This proves LTW can intercept and map OpenGL functions");
+#endif
 }
 
 // 增强关键函数的日志输出

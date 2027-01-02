@@ -268,7 +268,9 @@ void pick_format(GLint *internalformat, GLenum* type, GLenum* format) {
         case GL_DEPTH32F_STENCIL8: *format = GL_DEPTH_STENCIL; *type = GL_FLOAT_32_UNSIGNED_INT_24_8_REV; break;
         case GL_STENCIL_INDEX8: *format = GL_STENCIL_INDEX; *type = GL_UNSIGNED_BYTE; break;
         default:
+#if LTW_ENABLE_PROBES
             LTW_ERROR_PRINTF("LTW: pick_format fallthrough: %x", *internalformat);
+#endif
     }
 
 }
@@ -420,11 +422,13 @@ INTERNAL void pick_internalformat(GLint *internalformat, GLenum* type, GLenum* f
             break;
     }
     if(unsupported) {
+#if LTW_ENABLE_PROBES
         static bool warned = false;
         if(!warned) {
             warned = true;
             LTW_ERROR_PRINTF("LTW: unsupported texture format conversion (internal=0x%x format=0x%x type=0x%x), passing through without type conversion",
                              (unsigned)*internalformat, (unsigned)*format, (unsigned)*type);
         }
+#endif
     }
 }

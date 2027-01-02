@@ -355,11 +355,15 @@ void glGetFramebufferAttachmentParameteriv(GLenum target,
         case GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE:
         case GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE:
         case GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING:
+#if LTW_ENABLE_PROBES
             printf("LTW: parameter %x is not implemented yet\n", pname);
+#endif
             *params = 0;
             break;
         default:
+#if LTW_ENABLE_PROBES
             printf("LTW: parameter %x is not supported\n", pname);
+#endif
             *params = 0;
             break;
     }

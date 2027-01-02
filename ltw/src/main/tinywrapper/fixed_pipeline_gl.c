@@ -238,6 +238,7 @@ void glMultiTexCoord2f(GLenum texture, GLfloat s, GLfloat t) {
             // 世界光照坐标：供透视投影中的 Tessellator ITEM 绘制读取。
             fp_cur_lm_uv[0] = s; fp_cur_lm_uv[1] = t;
             fp_cur_lm_valid = true;
+#if LTW_ENABLE_PROBES
             if(s == 240.f && t == 240.f) {
                 if(ltw_lightmap_trace) {
                     static int lm_world_fullbright_cnt = 0;
@@ -253,22 +254,32 @@ void glMultiTexCoord2f(GLenum texture, GLfloat s, GLfloat t) {
                         LTW_ERROR_PRINTF("[LMT] mc2f s=%.3f t=%.3f", s, t);
                 }
             }
+#else
+            if(!(s == 240.f && t == 240.f)) {
+                fp_multi_lm_uv[0] = s; fp_multi_lm_uv[1] = t;
+                fp_multi_lm_valid = true;
+            }
+#endif
         } else if(valid_domain && s == 240.f && t == 240.f) {
             if(!lightmap_enabled) {
                 fp_gui_lm_uv[0] = s; fp_gui_lm_uv[1] = t;
                 fp_gui_lm_valid = true;
             }
+#if LTW_ENABLE_PROBES
             if(ltw_lightmap_trace) {
                 static int lm_mc_gui_cnt = 0;
                 if(lm_mc_gui_cnt++ < 20)
                     LTW_ERROR_PRINTF("[LMT] mc2f_fullbright s=%.3f t=%.3f en=%d",
                                      s, t, lightmap_enabled ? 1 : 0);
             }
+#endif
+#if LTW_ENABLE_PROBES
         } else if(ltw_lightmap_trace) {
             static int lm_mc_junk_cnt = 0;
             if(lm_mc_junk_cnt++ < 20)
                 LTW_ERROR_PRINTF("[LMT] mc2f_junk s=%.3f t=%.3f en=%d",
                                  s, t, lightmap_enabled ? 1 : 0);
+#endif
         }
     }
 }

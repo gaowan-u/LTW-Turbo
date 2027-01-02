@@ -581,14 +581,15 @@ static bool fp_const_from_draw = false;
 // fp_upload_client_arrays 在 CPU 路径拷贝（数据在绘制时刻仍有效）。
 static bool fp_last_lightmap_uv_valid = false;
 static GLfloat fp_last_lightmap_uv_snap[2] = {0.0f, 0.0f};
-// 诊断：LTW_LIGHTMAP_TRACE=1 时打印 lightmap 相关状态变化
-// （定位掉落物/手持物品昼夜亮度问题的临时探针，定位后移除）
+// 诊断：LTW_LIGHTMAP_TRACE=1 时打印 lightmap 相关状态变化（需 LTW_ENABLE_PROBES=1）
+#if LTW_ENABLE_PROBES
 bool ltw_lightmap_trace = false;
 bool ltw_tex_trace = false;
 static unsigned ltw_tex_trace_frame = 0;
 static int ltw_lm_trace_state = -1;
 // [TEX] v2：ITEM 绘制 pending 标记（prepare 置位，set_default_uniforms 末尾消费打印）
 static bool fp_tex_probe_pending = false;
+#endif
 static GLint fp_client_color_size = 0;
 static GLenum fp_client_color_type = GL_FLOAT;
 static GLsizei fp_client_color_stride = 0;
@@ -621,8 +622,10 @@ static bool fp_light_specular_valid[2] = {false, false};
 static GLfloat fp_light_model_ambient[3];
 static bool fp_light_model_ambient_valid = false;
 static bool fp_gui_item_shading_active = false;
+#if LTW_ENABLE_PROBES
 static unsigned fp_gui_item_trace_count = 0;
 static uint64_t fp_gui_item_trace_signatures[128];
+#endif
 
 // 纹理状态
 // MathCode: GL_TEXTURE_2D 启用状态是每个纹理单元独立的（桌面语义）。
@@ -758,6 +761,7 @@ static bool fp_gui_standard_lighting(void) {
     return fp_is_orthographic_projection();
 }
 
+#if LTW_ENABLE_PROBES
 static uint64_t fp_gui_trace_hash_bytes(uint64_t hash, const void* data, size_t size) {
     const uint8_t* bytes = (const uint8_t*)data;
     for(size_t index = 0; index < size; index++) {
@@ -914,6 +918,7 @@ static void fp_trace_gui_item(GLsizei count, bool orthographic, bool standard_li
                          fminf(0.4f + 0.6f * (fmaxf(dot0, 0.0f) + fmaxf(dot1, 0.0f)), 1.0f));
     }
 }
+#endif
 
 void fp_set_fixed_lighting_cap(GLenum cap, bool enabled) {
     if(cap == GL_LIGHTING) fp_lighting_enabled = enabled;
@@ -1123,7 +1128,8 @@ static void fp_ensure_program(void) {
     if(fp_init_done) return;
     if(!current_context) return;
 
-    // [SHD] 按 config 生成调试版 fragment shader（0=正常渲染）
+    // [SHD] 按 config 生成调试版 fragment shader（仅探针构建；0=正常渲染）
+#if LTW_ENABLE_PROBES
     int shdbg = ltw_config_get_int("shaderDebug", 0);
     const char* dbg_line = "";
     if(shdbg == 1)
@@ -1140,6 +1146,10 @@ static void fp_ensure_program(void) {
     snprintf(fp_fragment_shader_buf, sizeof(fp_fragment_shader_buf),
              fp_fragment_shader_tpl, dbg_line);
     LTW_ERROR_PRINTF("[SHD] shaderDebug=%d", shdbg);
+#else
+    snprintf(fp_fragment_shader_buf, sizeof(fp_fragment_shader_buf),
+             fp_fragment_shader_tpl, "");
+#endif
 
     GLuint vs = es3_functions.glCreateShader(GL_VERTEX_SHADER);
     GLuint fs = es3_functions.glCreateShader(GL_FRAGMENT_SHADER);
@@ -1204,6 +1214,7 @@ static void fp_ensure_program(void) {
     fp_guilight0_loc = es3_functions.glGetUniformLocation(prog, "uGuiLight0");
     fp_guilight1_loc = es3_functions.glGetUniformLocation(prog, "uGuiLight1");
     fp_nofarclip_loc = es3_functions.glGetUniformLocation(prog, "uNoFarClip");
+#if LTW_ENABLE_PROBES
     // [LOC] 一次性打印全部 uniform location——诊断驱动 uniform 布局/重定位
     LTW_ERROR_PRINTF("[LOC] mvp=%d tex=%d usetex=%d usecolor=%d color=%d "
                      "alphafunc=%d alpharef=%d single=%d lighttint=%d lightcolor=%d "
@@ -1212,6 +1223,7 @@ static void fp_ensure_program(void) {
                      fp_color_loc, fp_alphafunc_loc, fp_alpharef_loc, fp_single_loc,
                      fp_lighttint_loc, fp_lightcolor_loc, fp_lightmap_loc,
                      fp_uselightmap_loc, fp_lightmapuv_loc);
+#endif
 
     es3_functions.glGenBuffers(1, &fp_vbo);
     es3_functions.glGenBuffers(1, &fp_vbo_pos);
@@ -1748,7 +1760,9 @@ void fp_init(void) {
     fp_lightmap_const_active = false;
     fp_const_from_draw = false;
     fp_draw_nofarclip = false;
+#if LTW_ENABLE_PROBES
     fp_tex_probe_pending = false;
+#endif
     fp_last_lightmap_uv_valid = false;
     fp_last_lightmap_uv_snap[0] = fp_last_lightmap_uv_snap[1] = 0.0f;
     // 实体常量 lightmap 的 VBO 上传缓存随旧 context 的缓冲一起失效
@@ -1771,6 +1785,7 @@ void fp_init(void) {
     fp_fog_mode = 0x2601; // GL_LINEAR
     fp_fog_scale = 1.0f;
     // MathCode: 探针开关优先级 = LTW_LIGHTMAP_TRACE 环境变量 > 共享配置 lightmapTrace > 默认关。
+#if LTW_ENABLE_PROBES
     if(getenv("LTW_LIGHTMAP_TRACE")) {
         ltw_lightmap_trace = env_istrue("LTW_LIGHTMAP_TRACE");
     } else {
@@ -1785,6 +1800,7 @@ void fp_init(void) {
     }
     ltw_tex_trace_frame = 0;
     ltw_lm_trace_state = -1;
+#endif
     fp_client_active_texture = GL_TEXTURE0;
     fp_active_texture = GL_TEXTURE0;
     fp_texture_enabled[0] = fp_texture_enabled[1] = fp_texture_enabled[2] = false;
@@ -1813,7 +1829,9 @@ void fp_init(void) {
     fp_color_material_enabled = false;
     fp_color_material_configured = false;
     fp_gui_item_shading_active = false;
+#if LTW_ENABLE_PROBES
     fp_gui_item_trace_count = 0;
+#endif
     fp_blend_enabled = false;
     fp_blend_sfactor_rgb = GL_ONE;
     fp_blend_dfactor_rgb = GL_ZERO;
@@ -2065,21 +2083,27 @@ void fp_invalidate_vbo_upload(GLuint abo) {
 static void fp_snapshot_lightmap_uv_vbo(void) {
     if(fp_client_texcoord1_type != GL_SHORT || fp_client_texcoord1_size < 2 ||
        fp_client_texcoord1_abo == 0) {
+#if LTW_ENABLE_PROBES
         if(ltw_lightmap_trace)
             LTW_ERROR_PRINTF("[LMT] t1skip type=0x%x size=%d abo=%d",
                              fp_client_texcoord1_type, fp_client_texcoord1_size,
                              fp_client_texcoord1_abo);
+#endif
         return;
     }
     if(fp_vbo_upload_cache.abo != (GLuint)fp_client_texcoord1_abo || !fp_vbo_upload_cache.data) {
+#if LTW_ENABLE_PROBES
         if(ltw_lightmap_trace)
             LTW_ERROR_PRINTF("[LMT] t1nomatch upabo=%u updata=%p want=%d",
                              fp_vbo_upload_cache.abo, fp_vbo_upload_cache.data,
                              fp_client_texcoord1_abo);
+#endif
         return;
     }
+#if LTW_ENABLE_PROBES
     if(ltw_lightmap_trace)
         LTW_ERROR_PRINTF("[LMT] t1match upabo=%u", fp_vbo_upload_cache.abo);
+#endif
     // unit1 指针是 VBO 绝对偏移；上传偏移 + 指针偏移定位 UV1 在 CPU 缓冲中的位置
     ptrdiff_t abs_off = (ptrdiff_t)((uintptr_t)fp_client_texcoord1_ptr +
                                     (uintptr_t)fp_vbo_upload_cache.offset);
@@ -2087,9 +2111,11 @@ static void fp_snapshot_lightmap_uv_vbo(void) {
     const uint8_t* p = (const uint8_t*)fp_vbo_upload_cache.data + abs_off;
     int16_t u0 = *(const int16_t*)p;
     int16_t v0 = *(const int16_t*)(p + 2);
+#if LTW_ENABLE_PROBES
     if(ltw_lightmap_trace) {
         LTW_ERROR_PRINTF("[LMT] t1uv u0=%d v0=%d", u0, v0);
     }
+#endif
     if(u0 >= 0 && u0 <= 255 && v0 >= 0 && v0 <= 255) {
         fp_last_lightmap_uv_snap[0] = (GLfloat)u0 / 16.0f;
         fp_last_lightmap_uv_snap[1] = (GLfloat)v0 / 16.0f;
@@ -2113,10 +2139,12 @@ void fp_texcoord_pointer(GLint size, GLenum type, GLsizei stride, const void* po
         // MathCode: VBO 路径快照——从 Tessellator 上传缓存取首顶点亮度
         if(fp_client_texcoord1_touched) fp_snapshot_lightmap_uv_vbo();
         // MathCode: 云黑闪诊断——谁在世界段后设 unit1 指针（量极小，仅 UNIT1 指针设置点）
+#if LTW_ENABLE_PROBES
         if(ltw_lightmap_trace) {
             LTW_ERROR_PRINTF("[LMT] t1ptr size=%d type=0x%x stride=%d ptr=%p abo=%d",
                              size, type, stride, pointer, fp_client_texcoord1_abo);
         }
+#endif
     }
 }
 void fp_set_client_active_texture(GLenum unit) {
@@ -2184,6 +2212,7 @@ static int fp_texenv_unit_index(GLenum unit) {
 void fp_set_texture_enabled_unit(GLenum unit, bool enabled) {
     int idx = fp_texenv_unit_index(unit);
     if(idx >= 0 && idx < FP_TEXENV_UNITS) {
+#if LTW_ENABLE_PROBES
         if(ltw_tex_trace && fp_texture_enabled[idx] != enabled) {
             LTW_ERROR_PRINTF("[GTR] tee unit=0x%x idx=%d %d->%d en0=%d f%d",
                              (unsigned)unit, idx,
@@ -2191,6 +2220,7 @@ void fp_set_texture_enabled_unit(GLenum unit, bool enabled) {
                              fp_texture_enabled[0] ? 1 : 0,
                              (int)ltw_tex_trace_frame);
         }
+#endif
         fp_texture_enabled[idx] = enabled;
     }
 }
@@ -2207,20 +2237,24 @@ bool fp_lightmap_enabled(void) {
 // 显示列表回放专用：TEXTURE_ENABLE op 录制时来自 unit0 的
 // glEnable/glDisable(GL_TEXTURE_2D)，回放时固定写 unit0 槽位。
 void fp_set_unit0_texture_enabled(bool enabled) {
+#if LTW_ENABLE_PROBES
     if(ltw_tex_trace && fp_texture_enabled[0] != enabled) {
         LTW_ERROR_PRINTF("[GTR] tee0dl %d->%d f%d",
                          fp_texture_enabled[0] ? 1 : 0, enabled ? 1 : 0,
                          (int)ltw_tex_trace_frame);
     }
+#endif
     fp_texture_enabled[0] = enabled;
 }
 void fp_set_active_texture(GLuint unit) {
+#if LTW_ENABLE_PROBES
     if(ltw_tex_trace && unit != fp_active_texture) {
         LTW_ERROR_PRINTF("[GTR] act 0x%x->0x%x prog=%u f%d",
                          (unsigned)fp_active_texture, (unsigned)unit,
                          current_context ? (unsigned)current_context->program : 0u,
                          (int)ltw_tex_trace_frame);
     }
+#endif
     fp_active_texture = unit;
     // unit0 绑定由 glBindTexture 包装器按活动单元 CPU 跟踪（fp_notify_texture_bind_tex），
     // 切回 unit0 不需要向驱动查询（省每次 glActiveTexture(GL_TEXTURE0) 的 2 次同步查询）。
@@ -2767,6 +2801,7 @@ static void fp_set_default_uniforms(void) {
         }
     }
     fp_uniforms_initialized = true;
+#if LTW_ENABLE_PROBES
     // [TEX] v2：ITEM 绘制的最终 uniform 状态 + 未知纹理身份查询（见上文注释）
     if(fp_tex_probe_pending) {
         fp_tex_probe_pending = false;
@@ -2913,6 +2948,7 @@ static void fp_set_default_uniforms(void) {
             }
         }
     }
+#endif
 }
 
 // ---- F3 背景矩形批处理（阶段 B）----
@@ -3150,6 +3186,7 @@ bool fp_try_queue_gui_rect(GLenum mode, GLint first, GLsizei count) {
     }
 
     if(!eligible) {
+#if LTW_ENABLE_PROBES
         // 诊断：F3 底色矩形若没命中（例如格式/状态变化），打一次日志便于排查。
         static bool diag_reject = false;
         if(!diag_reject && mode == GL_QUADS && first == 0 && count == 4 &&
@@ -3173,6 +3210,7 @@ bool fp_try_queue_gui_rect(GLenum mode, GLint first, GLsizei count) {
                              (unsigned)fp_blend_dfactor_alpha,
                              fp_client_vertex_abo, fp_client_vertex_ptr);
         }
+#endif
         if(fp_rect_vertex_count > 0) fp_flush_immediate_batch();
         return false;
     }
@@ -3203,6 +3241,7 @@ bool fp_try_queue_gui_rect(GLenum mode, GLint first, GLsizei count) {
         fp_rect_vertex_cap = newcap;
     }
 
+#if LTW_ENABLE_PROBES
     static bool diag_hit = false;
     if(!diag_hit) {
         diag_hit = true;
@@ -3210,6 +3249,7 @@ bool fp_try_queue_gui_rect(GLenum mode, GLint first, GLsizei count) {
                          src_kind == 1 ? "cpu" : "vbo", (int)stride,
                          fp_client_vertex_abo);
     }
+#endif
 
     const uint8_t* v0 = src;
     const uint8_t* v1 = src + stride;
@@ -3280,6 +3320,7 @@ static bool fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
     es3_functions.glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)vsize * count,
                                fp_client_vertex_ptr, GL_STREAM_DRAW);
 
+#if LTW_ENABLE_PROBES
     // MathCode: 云黑闪终极诊断——小quad(count<=4)全量dump首顶点原始布局
     // 安全前提：本函数仅 vertex_abo==0（CPU 指针）时被调用；color/uv1 指针
     // 可能是 VBO 偏移残留（F5 崩溃教训），只解引用确认是 CPU 地址的字段。
@@ -3312,6 +3353,7 @@ static bool fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
                          (long)coloff,
                          u0d, v0d, u2d, v2d);
     }
+#endif
 
     // 位置 attribute：offset 0
     {
@@ -3399,19 +3441,23 @@ static bool fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
                uv1snapoff >= 0 && (size_t)uv1snapoff + 4 <= vsize) {
                 int16_t u0 = *(const int16_t*)p;
                 int16_t v0 = *(const int16_t*)(p + 2);
+#if LTW_ENABLE_PROBES
                 if(ltw_lightmap_trace) {
                     LTW_ERROR_PRINTF("[LMT] t1uv u0=%d v0=%d", u0, v0);
                 }
+#endif
                 if(u0 >= 0 && u0 <= 255 && v0 >= 0 && v0 <= 255) {
                     fp_last_lightmap_uv_snap[0] = (GLfloat)u0 / 16.0f;
                     fp_last_lightmap_uv_snap[1] = (GLfloat)v0 / 16.0f;
                     fp_last_lightmap_uv_valid = true;
                 }
+#if LTW_ENABLE_PROBES
             } else if(ltw_lightmap_trace && !uv1_touched && fp_client_texcoord1_abo == 0) {
                 // 残留 CPU 指针（非本次设置）——诊断：确认污染被拦截
                 static int t1stale_cnt = 0;
                 if(t1stale_cnt++ < 20)
                     LTW_ERROR_PRINTF("[LMT] t1stale (uv1_touched=0, snapshot skipped)");
+#endif
             }
         }
         fp_attr_disable(FP_ATTR_UV1);
@@ -3478,11 +3524,13 @@ static bool fp_is_end_sky_quad(GLsizei count) {
         const uint8_t* c = vp + (size_t)i * 24 + 20;
         if(c[0] != 40 || c[1] != 40 || c[2] != 40 || c[3] != 255) return false;
     }
+#if LTW_ENABLE_PROBES
     static bool logged = false;
     if(!logged) {
         logged = true;
         LTW_ERROR_PRINTF("[SKY] end skybox far-plane clipping disabled");
     }
+#endif
     return true;
 }
 
@@ -3536,11 +3584,13 @@ static bool fp_is_selection_box_strip(GLsizei count) {
          fabsf(p[14][2] - maxz) < 1e-3f)) return false;
     if(!(fabsf(p[15][0] - maxx) < 1e-3f && fabsf(p[15][1] - maxy) < 1e-3f &&
          fabsf(p[15][2] - minz) < 1e-3f)) return false;
+#if LTW_ENABLE_PROBES
     static bool logged = false;
     if(!logged) {
         logged = true;
         LTW_ERROR_PRINTF("[BOX] selection outline diagonal segments skipped");
     }
+#endif
     return true;
 }
 
@@ -3549,6 +3599,7 @@ bool fp_prepare_client_arrays(GLsizei count) {
     if(!fp_program) fp_ensure_program();
     if(!fp_program) return false;
 
+#if LTW_ENABLE_PROBES
     // [LMT] 诊断探针：掉落物/手持物品模型顶点少（<512），每次都打印；
     // 区块等大绘制只在状态变化时打印。定位掉落物亮度不稳定的状态竞态。
     if(ltw_lightmap_trace) {
@@ -3574,6 +3625,7 @@ bool fp_prepare_client_arrays(GLsizei count) {
                              fp_client_texcoord1_touched ? 1 : 0);
         }
     }
+#endif
     // MathCode: 2026-08-11 GUI 变色修复——消费 unit1 touched 标记：
     // 只有本次绘制前 MC 设置过 unit1 指针（lightmap 数据真实存在）才有效，
     // 残留指针（Tessellator 缓冲复用）不再能触发 lightmap。
@@ -3618,16 +3670,23 @@ bool fp_prepare_client_arrays(GLsizei count) {
                         fp_client_normal_stride == 24 &&
                         fp_client_vertex_abo == fp_client_texcoord_abo &&
                         fp_client_vertex_abo == fp_client_normal_abo);
-    bool orthographic = false;
     bool standard_lighting = false;
+#if LTW_ENABLE_PROBES
+    bool orthographic = false;
+#endif
     if(looks_item || looks_model) {
+#if LTW_ENABLE_PROBES
         orthographic = fp_is_orthographic_projection();
+#endif
         standard_lighting = fp_gui_standard_lighting();
     }
     fp_gui_item_shading_active = (looks_item || looks_model) && standard_lighting;
+#if LTW_ENABLE_PROBES
     if(looks_item || looks_model) fp_trace_gui_item(count, orthographic, standard_lighting);
+#endif
     fp_attr_disable(FP_ATTR_NORMAL);
 
+#if LTW_ENABLE_PROBES
     // MathCode: [FMT] 验证探针——格式签名 + unit1 快照决策。
     // 关注小绘制（实体/物品/方块类，<512 顶点，排除 count=4 的 GUI 矩形）：
     // ITEM 无 index-1 UV（norm=1 且 u1set=0），BLOCK 有（norm=0 且 u1set=1）。
@@ -3657,6 +3716,7 @@ bool fp_prepare_client_arrays(GLsizei count) {
                              vcol);
         }
     }
+#endif
 
     // GLES 3.x 禁止客户端数组指针。用数组"设置时"的 ARRAY_BUFFER 绑定判断：
     // 设置时未绑定（pointer 是 CPU 地址）→ 拷贝到 fp_vbo；设置时已绑定
@@ -3788,6 +3848,7 @@ bool fp_prepare_client_arrays(GLsizei count) {
         fp_last_lightmap_uv_valid = true;
         fp_lightmap_const_active = true;
         fp_const_from_draw = true;
+#if LTW_ENABLE_PROBES
         if(ltw_lightmap_trace) {
             LTW_ERROR_PRINTF("[LMT] draw_const uv=[%.3f %.3f] gui=%d",
                              fp_last_lightmap_uv_snap[0], fp_last_lightmap_uv_snap[1],
@@ -3844,6 +3905,7 @@ bool fp_prepare_client_arrays(GLsizei count) {
                                  (unsigned)fp_bound_texture1);
             }
         }
+#endif
     }
     // MathCode 2026-10-03 [TEX] 探针 v2：夜间创造物品栏图标黑——game9 日志
     // 铁证：白天 GUI 段 unit0 只绑 atlas(tex0=8)，夜间 GUI 段大量 tex0=94
@@ -3854,13 +3916,16 @@ bool fp_prepare_client_arrays(GLsizei count) {
     // 所有 CPU 跟踪状态夜间全正常但视觉黑 → 剩余嫌疑在驱动真值：
     // blend 因子 / depth / unit1(lightmap) 真实绑定（flush 恢复 CPU 值 +
     // MC GlStateManager 去重 = 错误状态永久盖章）。[GLS] 打驱动真值。
+#if LTW_ENABLE_PROBES
     if(ltw_lightmap_trace && looks_item) {
         fp_tex_probe_pending = true;
     }
+#endif
     // attribute 启用情况影响 uUseColor，这里重设 uniforms（bind 先于 prepare）
     fp_set_default_uniforms();
     // 只在本次绘制生效：后续绘制重新判定，避免 uNoFarClip 泄漏
     fp_draw_nofarclip = false;
+#if LTW_ENABLE_PROBES
     // MathCode 2026-12-18 [LMT] 纹理绑定真值探针：大绘制（区块/水/实体段）
     // 记录 CPU 跟踪 vs 驱动真值，定位 uUseTex 被误判为 0 的白水问题。
     if(ltw_lightmap_trace && count >= 512) {
@@ -3884,6 +3949,7 @@ bool fp_prepare_client_arrays(GLsizei count) {
                          current_context ? (unsigned)current_context->program : 0u,
                          (int)ltw_tex_trace_frame);
     }
+#endif
     if(fp_vao_active) {
         if(attrs_prepared) fp_attr_mask_valid = true;
         else fp_invalidate_attr_cache();
@@ -3918,29 +3984,35 @@ static bool fp_try_compat_program_draw(GLenum mode, GLint first, GLsizei count,
     if(prog == 0 || !ltws_program_is_compat(prog)) return false;
     if(fp_vbo == 0) return false;
     if(!fp_client_vertex_enabled || fp_client_vertex_size <= 0 || !fp_client_vertex_ptr) {
+#if LTW_ENABLE_PROBES
         if(ltw_tex_trace) {
             LTW_ERROR_PRINTF("[GTR] compat noarray prog=%u cnt=%d ven=%d vsize=%d vptr=%p f%d",
                              (unsigned)prog, (int)count, fp_client_vertex_enabled ? 1 : 0,
                              fp_client_vertex_size, fp_client_vertex_ptr,
                              (int)ltw_tex_trace_frame);
         }
+#endif
         return false;
     }
     // DS 的 BufferBuilder 走 CPU 交错数组；VBO 偏移路径暂不支持（保持原行为）。
     if(fp_client_vertex_abo != 0) {
+#if LTW_ENABLE_PROBES
         if(ltw_tex_trace) {
             LTW_ERROR_PRINTF("[GTR] compat vbo prog=%u cnt=%d abo=%d f%d",
                              (unsigned)prog, (int)count, fp_client_vertex_abo,
                              (int)ltw_tex_trace_frame);
         }
+#endif
         return false;
     }
+#if LTW_ENABLE_PROBES
     if(ltw_tex_trace) {
         LTW_ERROR_PRINTF("[GTR] compat prog=%u cnt=%d en0=%d tex0=%u act=0x%x f%d",
                          (unsigned)prog, (int)count, fp_texture_enabled[0] ? 1 : 0,
                          (unsigned)fp_bound_texture, (unsigned)fp_active_texture,
                          (int)ltw_tex_trace_frame);
     }
+#endif
 
     GLint old_abo = current_context->bound_buffers[0];
     fp_upload_client_arrays(count, fp_client_texcoord1_touched);
@@ -4501,9 +4573,12 @@ static uint32_t fp_dl_read_idx(const void* src, GLenum type, GLsizei i) {
 // 帧首天空/云 DL 消费上帧手持 mc2f 残留 (0,240) → 天空灰/白云黑；清后帧首
 // 快照无效，天空/云 uselm=0 满亮（vanilla 语义）。生物/掉落物渲染前 MC 都会
 // 重新 setLightmap，不受影响。
+#if LTW_ENABLE_PROBES
 unsigned fp_tex_trace_seq(void) { return ltw_tex_trace_frame; }
+#endif
 
 void fp_frame_reset_lightmap(void) {
+#if LTW_ENABLE_PROBES
     if(ltw_tex_trace) {
         ltw_tex_trace_frame++;
         LTW_ERROR_PRINTF("[GTR] frame %u en0=%d en1=%d act=0x%x tex0=%u prog=%u",
@@ -4512,6 +4587,7 @@ void fp_frame_reset_lightmap(void) {
                          (unsigned)fp_active_texture, (unsigned)fp_bound_texture,
                          current_context ? (unsigned)current_context->program : 0u);
     }
+#endif
     fp_multi_lm_valid = false;
     fp_cur_lm_valid = false;
     // 不要清 fp_gui_lm_valid：HUD/快捷栏物品在 Zalith+OptiFine 下不会发
@@ -4538,6 +4614,7 @@ static bool fp_begin_dl_replay(void) {
     // 固定管线只消费 unit0 的纹理；先记录应用的活动单元与 unit0 绑定
     // （CPU 跟踪，避免每个 glCallList 都向驱动做 2 次同步查询）
     if(!fp_bound_texture_valid) fp_refresh_bound_texture();
+#if LTW_ENABLE_PROBES
     if(ltw_tex_trace &&
        (!fp_texture_enabled[0] ||
         (current_context && current_context->program != 0))) {
@@ -4547,6 +4624,7 @@ static bool fp_begin_dl_replay(void) {
                          current_context ? (unsigned)current_context->program : 0u,
                          (int)ltw_tex_trace_frame);
     }
+#endif
     dl_saved_active_tex = (GLint)fp_active_texture;
     dl_saved_bound_tex = (GLint)fp_bound_texture;
     dl_saved_texture_valid = (fp_bound_texture != 0);
@@ -4592,6 +4670,7 @@ static bool fp_begin_dl_replay(void) {
         fp_lightmap_const_active = false;
         fp_multi_lm_valid = false;
     }
+#if LTW_ENABLE_PROBES
     // MathCode: 生物黑闪诊断——实体 DL 回放的常量 lightmap 快照值
     if(ltw_lightmap_trace) {
         LTW_ERROR_PRINTF("[LMT] dlent const=%d uv=[%.3f %.3f] valid=%d tex1=%u en=%d gui=%d",
@@ -4601,6 +4680,7 @@ static bool fp_begin_dl_replay(void) {
                          fp_bound_texture1, fp_lightmap_enabled() ? 1 : 0,
                          fp_is_orthographic_projection() ? 1 : 0);
     }
+#endif
 
     fp_raw_use_program(fp_program);
     if(current_context) current_context->program = fp_program;
@@ -4633,13 +4713,16 @@ static void fp_end_dl_replay(void) {
     fp_bound_texture = (GLuint)dl_saved_bound_tex; // unit0 绑定已还原，同步跟踪
     fp_bound_texture_valid = true;
     fp_bound_single_channel = dl_saved_single_channel;
+#if LTW_ENABLE_PROBES
     if(ltw_tex_trace && fp_texture_enabled[0] != dl_saved_texture_enabled) {
         LTW_ERROR_PRINTF("[GTR] dlend restore en0 %d->%d f%d",
                          fp_texture_enabled[0] ? 1 : 0,
                          dl_saved_texture_enabled ? 1 : 0,
                          (int)ltw_tex_trace_frame);
     }
+#endif
     fp_texture_enabled[0] = dl_saved_texture_enabled;
+#if LTW_ENABLE_PROBES
     if(ltw_tex_trace &&
        (!fp_texture_enabled[0] || !dl_saved_texture_enabled)) {
         LTW_ERROR_PRINTF("[GTR] dlend en0=%d act=0x%x tex0=%u f%d",
@@ -4647,6 +4730,7 @@ static void fp_end_dl_replay(void) {
                          (unsigned)dl_saved_active_tex, (unsigned)dl_saved_bound_tex,
                          (int)ltw_tex_trace_frame);
     }
+#endif
     es3_functions.glActiveTexture((GLenum)dl_saved_active_tex);
     // 同步内部活动单元跟踪，避免后续 glBindTexture 的刷新判断用旧值
     fp_active_texture = (GLenum)dl_saved_active_tex;
@@ -4914,6 +4998,7 @@ static void fp_dl_play_client_cached(dl_op_entry_t* op, const dl_client_draw_pay
     // GUI 物品光照：缓存 VAO 已绑定法线，这里按当前投影/光照状态决定
     // uGuiLighting；状态变化必须重设 uniforms（否则沿用上一笔的开关）。
     bool gui_shading = fp_dl_gui_shaded_snapshot(&p->snap) && fp_gui_standard_lighting();
+#if LTW_ENABLE_PROBES
     if(ltw_lightmap_trace && gui_shading) {
         static int gui_dl_trace_cnt = 0;
         if(gui_dl_trace_cnt++ < 40)
@@ -4921,6 +5006,7 @@ static void fp_dl_play_client_cached(dl_op_entry_t* op, const dl_client_draw_pay
                              p->count, p->snap.vertex_stride,
                              (long)p->snap.normal_off, (long)p->snap.texcoord_off);
     }
+#endif
     bool uv1_changed = (use_uv1 != dl_last_uv1_active);
     fp_client_uv1_active = use_uv1;
     if(dl_replay_dirty || use_color != dl_last_uuse_color ||
