@@ -151,7 +151,9 @@ char * GlslConvert::Optimize(
 			}
 
 			freopen("CON", "w", stdout);
+#if LTW_ENABLE_PROBES
 			printf("Ast Export => SUCCESS\n");
+#endif
 
 			fp = fopen("tmp_ast", "r");
 			if (fp)
@@ -300,6 +302,16 @@ char * GlslConvert::Optimize(
 	// free
 	if (program)
 	{
+		// _mesa_clear_shader_program_data 不会释放这些 C++ 容器（UniformHash
+		// 还会被直接置空），必须先显式 delete，避免每次着色器编译泄漏。
+		delete program->AttributeBindings;
+		program->AttributeBindings = NULL;
+		delete program->FragDataBindings;
+		program->FragDataBindings = NULL;
+		delete program->FragDataIndexBindings;
+		program->FragDataIndexBindings = NULL;
+		delete program->UniformHash;
+		program->UniformHash = NULL;
 		_mesa_clear_shader_program_data(ctx, program);
 		ralloc_free(program);
 	}

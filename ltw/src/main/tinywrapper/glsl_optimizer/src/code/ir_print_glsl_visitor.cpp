@@ -139,7 +139,9 @@ const char* str_primtype(GLenum type, bool out) {
         case GL_TRIANGLE_STRIP_ADJACENCY:
         case GL_TRIANGLES_ADJACENCY: return "triangles_adjacency";
         default:
+#if LTW_ENABLE_PROBES
             printf("Unhandled geom shader input primtype: %x\n", type);
+#endif
             return "unknown";
     }
     else switch(type) {
@@ -147,7 +149,9 @@ const char* str_primtype(GLenum type, bool out) {
         case GL_LINE_STRIP: return "line_strip";
         case GL_TRIANGLE_STRIP: return "triangle_strip";
         default:
+#if LTW_ENABLE_PROBES
             printf("Unhandled geom shader output primtype: %x\n", type);
+#endif
             return "unknown";
     }
 }
@@ -191,10 +195,12 @@ void print_layout(sbuffer& str, struct _mesa_glsl_parse_state* state, ast_type_q
 }
 
 void nan_check_warn() {
+#if LTW_ENABLE_PROBES
     static bool warned = false;
     if(warned) return;
     printf("LTW shader optimizer will emit NaN checks for fragment outputs. This may lead to loss of performance.\n");
     warned = true;
+#endif
 }
 
 void print_nan_check_funcs(sbuffer& str) {
@@ -1480,11 +1486,15 @@ IR_TO_GLSL::visit(ir_texture* ir)
     if (is_shadow) {
         //printf("stateversion: %i, %i\n", state->language_version, state->original_language_version);
         if (state->language_version >= 130 && ir->type->vector_elements > 2){
+#if LTW_ENABLE_PROBES
             printf("closing vec4 wrapper");
+#endif
             generated_source.append(")"); // Close the vec4 wrapper
         } else {
             if (state->language_version < 130 && state->original_language_version >= 130) {
+#if LTW_ENABLE_PROBES
                 printf("reducing vec4 to float");
+#endif
                 generated_source.append(".x"); // Reduce from vec4 to float
             }
         }

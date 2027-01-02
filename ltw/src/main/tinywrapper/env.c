@@ -50,7 +50,9 @@ INTERNAL size_t detect_device_memory_mb(void) {
     }
 
     size_t total_mem_mb = total_mem_kb / 1024;
+#if LTW_ENABLE_PROBES
     LTW_ERROR_PRINTF("LTW: Detected device memory: %zu MB", total_mem_mb);
+#endif
 
     return total_mem_mb;
 }

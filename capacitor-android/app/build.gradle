@@ -30,8 +30,8 @@ android {
         applicationId "ltw.turbo"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 5
-        versionName "1.0.3"
+        versionCode 6
+        versionName "1.0.4"
         buildConfigField "String", "BUILD_COMMIT", buildConfigString(buildCommit)
         buildConfigField "String", "BUILD_TIME", buildConfigString(buildTime)
         buildConfigField "String", "CI_RUN", buildConfigString(ciRun)

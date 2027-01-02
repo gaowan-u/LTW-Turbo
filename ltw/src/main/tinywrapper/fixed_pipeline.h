@@ -20,6 +20,7 @@
 #include <GLES3/gl3.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include "ltw_probes.h"
 
 // GLES3/gl3.h 不含 GLdouble（桌面 GL 类型）。仓库 GL/gl.h 定义了它；
 // 若两者都包含会重复 typedef，这里用宏守卫保证只定义一次。
@@ -115,9 +116,11 @@ void fp_texcoord_pointer(GLint size, GLenum type, GLsizei stride, const void* po
 void fp_note_vbo_upload(GLuint abo, GLintptr offset, GLsizeiptr size, const void* data);
 // 缓冲内容被替换/删除时使 CPU 上传缓存失效（避免 UV1 快照解引用旧指针）
 void fp_invalidate_vbo_upload(GLuint abo);
+#if LTW_ENABLE_PROBES
 extern bool ltw_lightmap_trace;
 extern bool ltw_tex_trace;
 unsigned fp_tex_trace_seq(void);
+#endif
 extern float fp_multi_lm_uv[2];
 extern bool fp_multi_lm_valid;
 extern float fp_cur_lm_uv[2];
@@ -133,6 +136,7 @@ void fp_set_fixed_lighting_cap(GLenum cap, bool enabled);
 void fp_lightfv(GLenum light, GLenum pname, const GLfloat* params);
 void fp_light_modelfv(GLenum pname, const GLfloat* params);
 void fp_set_color_material(GLenum face, GLenum mode);
+void fp_materialfv(GLenum face, GLenum pname, const GLfloat* params);
 void fp_end_gui_item_shading(void);
 void fp_enable_client_state(GLenum cap);
 void fp_disable_client_state(GLenum cap);
@@ -232,6 +236,7 @@ void fp_fogiv(GLenum pname, const GLint* params);
 // GLSL 1.20 固定管线内建兼容（实现在 shader_wrapper.c）
 bool ltws_program_is_compat(GLuint program);
 void ltws_compat_upload_uniforms(GLuint program);
+void ltws_compat_cache_clear_context(const void* ctx);
 
 // ---- Display list support ----
 // Minecraft <=1.12 renders entity models through glNewList/glCallList display

@@ -7,6 +7,13 @@
 # ============================================================
 LOCAL_PATH := $(call my-dir)
 
+# 诊断探针默认不编译；排查问题时 ndk-build LTW_DEBUG_PROBES=1 启用（见 ltw_probes.h）
+ifeq ($(LTW_DEBUG_PROBES),1)
+LTW_PROBE_CFLAGS := -DLTW_ENABLE_PROBES=1
+else
+LTW_PROBE_CFLAGS :=
+endif
+
 include $(CLEAR_VARS)
 LOCAL_MODULE := glsl_optimizer
 LOCAL_SRC_FILES := glsl_optimizer/src/code/ir_print_glsl_visitor.cpp \
@@ -390,7 +397,8 @@ LOCAL_CFLAGS += -DHAVE_OPENGL
 LOCAL_CFLAGS += -DHAVE_OPENGL_ES_1
 LOCAL_CFLAGS += -DHAVE_OPENGL_ES_2
 LOCAL_CFLAGS += -fvisibility=hidden
-LOCAL_LDFLAGS := -ffunction-sections -fdata-sections
+LOCAL_CFLAGS += $(LTW_PROBE_CFLAGS)
+LOCAL_LDFLAGS += -ffunction-sections -fdata-sections
 include $(BUILD_STATIC_LIBRARY)
 
 include $(CLEAR_VARS)
@@ -419,8 +427,9 @@ LOCAL_SRC_FILES := \
     unordered_map/unordered_map.c \
     unordered_map/int_hash.c
 LOCAL_STATIC_LIBRARIES := glsl_optimizer
-LOCAL_LDFLAGS := -ffunction-sections -fdata-sections -Wl,--version-script=$(LOCAL_PATH)/version.script
+LOCAL_LDFLAGS += -ffunction-sections -fdata-sections -Wl,--version-script=$(LOCAL_PATH)/version.script
 # Comment for debugging
 LOCAL_LDFLAGS += -flto -Wl,--gc-sections
+LOCAL_CFLAGS += $(LTW_PROBE_CFLAGS)
 LOCAL_LDLIBS := -llog -lEGL
 include $(BUILD_SHARED_LIBRARY)

@@ -9,7 +9,10 @@
  *
  * 游戏探针请求到 GLES 不存在的函数时，返回空实现而不是
  * functionMissingAbort 直接中止；同时提供少量固定管线杂项入口
- * （glGetDoublev、glMaterial* 等）的桌面语义兜底。
+ * （glFog* 等）的桌面语义兜底。
+ * 与 es3_overrides.h 中已实现入口重名的 stub 已移除（覆写表优先命中，
+ * 这些 stub 永远不会被 resolve_stub 使用）；探针构建下 proc.c 会记录
+ * 被 stub 兜底的未实现入口名（[STUB]）。
  */
 #include <stdbool.h>
 #include <stdio.h>
@@ -18,133 +21,37 @@
 
 // Fixed-pipeline fog is tracked for GLSL 1.20 compatibility shaders.
 // Light state is tracked by fixed_pipeline_gl.c.
-void glLightf(GLenum light, GLenum pname, GLfloat param) { (void)light; (void)pname; (void)param; }
-void glLighti(GLenum light, GLenum pname, GLint param) { (void)light; (void)pname; (void)param; }
-void glLightiv(GLenum light, GLenum pname, const GLint *params) { (void)light; (void)pname; (void)params; }
-void glLightModelf(GLenum pname, GLfloat param) { (void)pname; (void)param; }
-void glLightModeli(GLenum pname, GLint param) { (void)pname; (void)param; }
-void glLightModeliv(GLenum pname, const GLint *params) { (void)pname; (void)params; }
 void glFogf(GLenum pname, GLfloat param) { fp_fogf(pname, param); }
 void glFogfv(GLenum pname, const GLfloat *params) { fp_fogfv(pname, params); }
 void glFogi(GLenum pname, GLint param) { fp_fogi(pname, param); }
 void glFogiv(GLenum pname, const GLint *params) { fp_fogiv(pname, params); }
-void stub_glCullFace() {
-}
 void stub_glFrontFace() {
-}
-void stub_glHint() {
-}
-void stub_glLineWidth() {
 }
 void stub_glPointSize() {
 }
 void stub_glPolygonMode() {
 }
-void stub_glScissor() {
-}
-void stub_glTexParameterf() {
-}
-void stub_glTexParameterfv() {
-}
-void stub_glTexParameteri() {
-}
-void stub_glTexParameteriv() {
-}
 void stub_glTexImage1D() {
-}
-void stub_glTexImage2D() {
-}
-void stub_glDrawBuffer() {
 }
 void stub_glClear() {
 }
 void stub_glClearColor() {
 }
-void stub_glClearStencil() {
-}
-void stub_glClearDepth() {
-}
-void stub_glStencilMask() {
-}
-void stub_glColorMask() {
-}
-void stub_glDepthMask() {
-}
-void stub_glDisable() {
-}
-void stub_glEnable() {
-}
-void stub_glFinish() {
-}
-void stub_glFlush() {
-}
-void stub_glBlendFunc() {
-}
 void stub_glLogicOp() {
-}
-void stub_glStencilFunc() {
-}
-void stub_glStencilOp() {
-}
-void stub_glDepthFunc() {
 }
 void stub_glPixelStoref() {
 }
-void stub_glPixelStorei() {
-}
 void stub_glReadBuffer() {
-}
-void stub_glReadPixels() {
-}
-__attribute__((used)) void stub_glGetBooleanv() {
-}
-__attribute__((used)) void stub_glGetDoublev() {
-}
-void stub_glGetError() {
-}
-__attribute__((used)) void stub_glGetFloatv() {
-}
-void stub_glGetIntegerv() {
-}
-void stub_glGetString() {
-}
-void stub_glGetTexImage() {
-}
-void stub_glGetTexParameterfv() {
-}
-void stub_glGetTexParameteriv() {
-}
-void stub_glGetTexLevelParameterfv() {
-}
-void stub_glGetTexLevelParameteriv() {
 }
 void stub_glIsEnabled() {
 }
-void stub_glDepthRange() {
-}
-void stub_glViewport() {
-}
-void stub_glDrawArrays() {
-}
-void stub_glDrawElements() {
-}
 void stub_glGetPointerv() {
-}
-void stub_glPolygonOffset() {
 }
 void stub_glCopyTexImage1D() {
 }
-void stub_glCopyTexImage2D() {
-}
 void stub_glCopyTexSubImage1D() {
 }
-void stub_glCopyTexSubImage2D() {
-}
 void stub_glTexSubImage1D() {
-}
-void stub_glTexSubImage2D() {
-}
-void stub_glBindTexture() {
 }
 void stub_glDeleteTextures() {
 }
@@ -152,17 +59,7 @@ void stub_glGenTextures() {
 }
 void stub_glIsTexture() {
 }
-void stub_glDrawRangeElements() {
-}
-void stub_glTexImage3D() {
-}
-void stub_glTexSubImage3D() {
-}
 void stub_glCopyTexSubImage3D() {
-}
-void stub_glActiveTexture() {
-}
-void stub_glSampleCoverage() {
 }
 void stub_glCompressedTexImage3D() {
 }
@@ -177,12 +74,6 @@ void stub_glCompressedTexSubImage2D() {
 void stub_glCompressedTexSubImage1D() {
 }
 void stub_glGetCompressedTexImage() {
-}
-void stub_glBlendFuncSeparate() {
-}
-void stub_glMultiDrawArrays() {
-}
-void stub_glMultiDrawElements() {
 }
 void stub_glPointParameterf() {
 }
@@ -208,25 +99,13 @@ void stub_glEndQuery() {
 }
 void stub_glGetQueryiv() {
 }
-void stub_glGetQueryObjectiv() {
-}
 void stub_glGetQueryObjectuiv() {
-}
-void stub_glBindBuffer() {
-}
-void stub_glDeleteBuffers() {
 }
 void stub_glGenBuffers() {
 }
 void stub_glIsBuffer() {
 }
-void stub_glBufferData() {
-}
-void stub_glBufferSubData() {
-}
 void stub_glGetBufferSubData() {
-}
-void stub_glMapBuffer() {
 }
 void stub_glUnmapBuffer() {
 }
@@ -236,33 +115,7 @@ void stub_glGetBufferPointerv() {
 }
 void stub_glBlendEquationSeparate() {
 }
-void stub_glDrawBuffers() {
-}
-void stub_glStencilOpSeparate() {
-}
-void stub_glStencilFuncSeparate() {
-}
-void stub_glStencilMaskSeparate() {
-}
-void stub_glAttachShader() {
-}
 void stub_glBindAttribLocation() {
-}
-void stub_glCompileShader() {
-}
-void stub_glCreateProgram() {
-}
-void stub_glCreateShader() {
-}
-void stub_glDeleteProgram() {
-}
-void stub_glDeleteShader() {
-}
-void stub_glDetachShader() {
-}
-void stub_glDisableVertexAttribArray() {
-}
-void stub_glEnableVertexAttribArray() {
 }
 void stub_glGetActiveAttrib() {
 }
@@ -276,13 +129,9 @@ void stub_glGetProgramiv() {
 }
 void stub_glGetProgramInfoLog() {
 }
-void stub_glGetShaderiv() {
-}
 void stub_glGetShaderInfoLog() {
 }
 void stub_glGetShaderSource() {
-}
-void stub_glGetUniformLocation() {
 }
 void stub_glGetUniformfv() {
 }
@@ -300,21 +149,7 @@ void stub_glIsProgram() {
 }
 void stub_glIsShader() {
 }
-void stub_glLinkProgram() {
-}
-void stub_glShaderSource() {
-}
-void stub_glUseProgram() {
-}
 void stub_glUniform1f() {
-}
-void stub_glUniform2f() {
-}
-void stub_glUniform3f() {
-}
-void stub_glUniform4f() {
-}
-void stub_glUniform1i() {
 }
 void stub_glUniform2i() {
 }
@@ -323,10 +158,6 @@ void stub_glUniform3i() {
 void stub_glUniform4i() {
 }
 void stub_glUniform1fv() {
-}
-void stub_glUniform2fv() {
-}
-void stub_glUniform3fv() {
 }
 void stub_glUniform4fv() {
 }
@@ -342,65 +173,21 @@ void stub_glUniformMatrix2fv() {
 }
 void stub_glUniformMatrix3fv() {
 }
-void stub_glUniformMatrix4fv() {
-}
 void stub_glValidateProgram() {
-}
-void stub_glVertexAttrib1d() {
-}
-void stub_glVertexAttrib1dv() {
 }
 void stub_glVertexAttrib1f() {
 }
 void stub_glVertexAttrib1fv() {
 }
-void stub_glVertexAttrib1s() {
-}
-void stub_glVertexAttrib1sv() {
-}
-void stub_glVertexAttrib2d() {
-}
-void stub_glVertexAttrib2dv() {
-}
 void stub_glVertexAttrib2f() {
 }
 void stub_glVertexAttrib2fv() {
-}
-void stub_glVertexAttrib2s() {
-}
-void stub_glVertexAttrib2sv() {
-}
-void stub_glVertexAttrib3d() {
-}
-void stub_glVertexAttrib3dv() {
 }
 void stub_glVertexAttrib3f() {
 }
 void stub_glVertexAttrib3fv() {
 }
-void stub_glVertexAttrib3s() {
-}
-void stub_glVertexAttrib3sv() {
-}
-void stub_glVertexAttrib4Nbv() {
-}
-void stub_glVertexAttrib4Niv() {
-}
-void stub_glVertexAttrib4Nsv() {
-}
-void stub_glVertexAttrib4Nub() {
-}
-void stub_glVertexAttrib4Nubv() {
-}
-void stub_glVertexAttrib4Nuiv() {
-}
-void stub_glVertexAttrib4Nusv() {
-}
 void stub_glVertexAttrib4bv() {
-}
-void stub_glVertexAttrib4d() {
-}
-void stub_glVertexAttrib4dv() {
 }
 void stub_glVertexAttrib4f() {
 }
@@ -408,17 +195,11 @@ void stub_glVertexAttrib4fv() {
 }
 void stub_glVertexAttrib4iv() {
 }
-void stub_glVertexAttrib4s() {
-}
-void stub_glVertexAttrib4sv() {
-}
 void stub_glVertexAttrib4ubv() {
 }
 void stub_glVertexAttrib4uiv() {
 }
 void stub_glVertexAttrib4usv() {
-}
-void stub_glVertexAttribPointer() {
 }
 void stub_glUniformMatrix2x3fv() {
 }
@@ -448,10 +229,6 @@ void stub_glBeginTransformFeedback() {
 }
 void stub_glEndTransformFeedback() {
 }
-void stub_glBindBufferRange() {
-}
-void stub_glBindBufferBase() {
-}
 void stub_glTransformFeedbackVaryings() {
 }
 void stub_glGetTransformFeedbackVarying() {
@@ -468,49 +245,15 @@ void stub_glGetVertexAttribIiv() {
 }
 void stub_glGetVertexAttribIuiv() {
 }
-void stub_glVertexAttribI1i() {
-}
-void stub_glVertexAttribI2i() {
-}
-void stub_glVertexAttribI3i() {
-}
 void stub_glVertexAttribI4i() {
-}
-void stub_glVertexAttribI1ui() {
-}
-void stub_glVertexAttribI2ui() {
-}
-void stub_glVertexAttribI3ui() {
 }
 void stub_glVertexAttribI4ui() {
 }
-void stub_glVertexAttribI1iv() {
-}
-void stub_glVertexAttribI2iv() {
-}
-void stub_glVertexAttribI3iv() {
-}
 void stub_glVertexAttribI4iv() {
-}
-void stub_glVertexAttribI1uiv() {
-}
-void stub_glVertexAttribI2uiv() {
-}
-void stub_glVertexAttribI3uiv() {
 }
 void stub_glVertexAttribI4uiv() {
 }
-void stub_glVertexAttribI4bv() {
-}
-void stub_glVertexAttribI4sv() {
-}
-void stub_glVertexAttribI4ubv() {
-}
-void stub_glVertexAttribI4usv() {
-}
 void stub_glGetUniformuiv() {
-}
-void stub_glBindFragDataLocation() {
 }
 void stub_glGetFragDataLocation() {
 }
@@ -530,23 +273,11 @@ void stub_glUniform3uiv() {
 }
 void stub_glUniform4uiv() {
 }
-void stub_glTexParameterIiv() {
-}
-void stub_glTexParameterIuiv() {
-}
 void stub_glGetTexParameterIiv() {
 }
 void stub_glGetTexParameterIuiv() {
 }
-void stub_glClearBufferiv() {
-}
-void stub_glClearBufferuiv() {
-}
-void stub_glClearBufferfv() {
-}
 void stub_glClearBufferfi() {
-}
-void stub_glGetStringi() {
 }
 void stub_glIsRenderbuffer() {
 }
@@ -556,55 +287,21 @@ void stub_glDeleteRenderbuffers() {
 }
 void stub_glGenRenderbuffers() {
 }
-void stub_glRenderbufferStorage() {
-}
 void stub_glGetRenderbufferParameteriv() {
 }
 void stub_glIsFramebuffer() {
 }
-void stub_glBindFramebuffer() {
-}
-void stub_glDeleteFramebuffers() {
-}
-void stub_glGenFramebuffers() {
-}
-void stub_glCheckFramebufferStatus() {
-}
 void stub_glFramebufferTexture1D() {
-}
-void stub_glFramebufferTexture2D() {
 }
 void stub_glFramebufferTexture3D() {
 }
-void stub_glFramebufferRenderbuffer() {
-}
-void stub_glGetFramebufferAttachmentParameteriv() {
-}
-void stub_glGenerateMipmap() {
-}
-void stub_glBlitFramebuffer() {
-}
 void stub_glRenderbufferStorageMultisample() {
-}
-void stub_glFramebufferTextureLayer() {
-}
-void stub_glMapBufferRange() {
-}
-void stub_glFlushMappedBufferRange() {
-}
-void stub_glBindVertexArray() {
 }
 void stub_glDeleteVertexArrays() {
 }
 void stub_glGenVertexArrays() {
 }
 void stub_glIsVertexArray() {
-}
-void stub_glDrawArraysInstanced() {
-}
-void stub_glDrawElementsInstanced() {
-}
-void stub_glTexBuffer() {
 }
 void stub_glPrimitiveRestartIndex() {
 }
@@ -624,13 +321,9 @@ void stub_glGetActiveUniformBlockName() {
 }
 void stub_glUniformBlockBinding() {
 }
-void stub_glDrawElementsBaseVertex() {
-}
 void stub_glDrawRangeElementsBaseVertex() {
 }
 void stub_glDrawElementsInstancedBaseVertex() {
-}
-void stub_glMultiDrawElementsBaseVertex() {
 }
 void stub_glProvokingVertex() {
 }
@@ -699,8 +392,6 @@ void stub_glQueryCounter() {
 void stub_glGetQueryObjecti64v() {
 }
 void stub_glGetQueryObjectui64v() {
-}
-void stub_glVertexAttribDivisor() {
 }
 void stub_glVertexAttribP1ui() {
 }
@@ -817,8 +508,6 @@ void stub_glShaderBinary() {
 void stub_glGetShaderPrecisionFormat() {
 }
 void stub_glDepthRangef() {
-}
-void stub_glClearDepthf() {
 }
 void stub_glGetProgramBinary() {
 }
@@ -1056,8 +745,6 @@ void stub_glGetProgramResourceLocationIndex() {
 }
 void stub_glShaderStorageBlockBinding() {
 }
-void stub_glTexBufferRange() {
-}
 void stub_glTexStorage2DMultisample() {
 }
 void stub_glTexStorage3DMultisample() {
@@ -1076,8 +763,6 @@ void stub_glVertexAttribBinding() {
 }
 void stub_glVertexBindingDivisor() {
 }
-void stub_glDebugMessageControl() {
-}
 void stub_glDebugMessageInsert() {
 }
 void stub_glDebugMessageCallback() {
@@ -1095,8 +780,6 @@ void stub_glGetObjectLabel() {
 void stub_glObjectPtrLabel() {
 }
 void stub_glGetObjectPtrLabel() {
-}
-void stub_glBufferStorage() {
 }
 void stub_glClearTexImage() {
 }
@@ -2588,136 +2271,8 @@ void stub_glNamedFramebufferTextureMultiviewOVR() {
 }
 
 //BUILD SUCCESSFUL (total time: 0 seconds)
-__attribute__((used)) void stub_glBegin() {
-}
-
-__attribute__((used)) void stub_glEnd() {
-}
-
-__attribute__((used)) void stub_glVertexPointer() {
-}
-
-__attribute__((used)) void stub_glColorPointer() {
-}
-
-__attribute__((used)) void stub_glTexCoordPointer() {
-}
-
-__attribute__((used)) void stub_glNormalPointer() {
-}
-
-__attribute__((used)) void stub_glEnableClientState() {
-}
-
-__attribute__((used)) void stub_glDisableClientState() {
-}
-
-__attribute__((used)) void stub_glArrayElement() {
-}
-
-__attribute__((used)) void stub_glMatrixMode() {
-}
-
-__attribute__((used)) void stub_glLoadIdentity() {
-}
-
-__attribute__((used)) void stub_glLoadMatrixf() {
-}
-
-__attribute__((used)) void stub_glLoadMatrixd() {
-}
-
-__attribute__((used)) void stub_glMultMatrixf() {
-}
-
-__attribute__((used)) void stub_glMultMatrixd() {
-}
-
-__attribute__((used)) void stub_glPushMatrix() {
-}
-
-__attribute__((used)) void stub_glPopMatrix() {
-}
-
-__attribute__((used)) void stub_glOrtho() {
-}
-
-__attribute__((used)) void stub_glFrustum() {
-}
-
-__attribute__((used)) void stub_glTranslatef() {
-}
-
-__attribute__((used)) void stub_glTranslated() {
-}
-
-__attribute__((used)) void stub_glRotatef() {
-}
-
-__attribute__((used)) void stub_glScalef() {
-}
-
-__attribute__((used)) void stub_glShadeModel() {
-}
-
-__attribute__((used)) void stub_glPushAttrib() {
-}
-
-__attribute__((used)) void stub_glPopAttrib() {
-}
-
-__attribute__((used)) void stub_glColor3f() {
-}
-
-__attribute__((used)) void stub_glColor4f() {
-}
-
-__attribute__((used)) void stub_glColor4ub() {
-}
-
-__attribute__((used)) void stub_glColor3ub() {
-}
-
-__attribute__((used)) void stub_glColor4fv() {
-}
-
-__attribute__((used)) void stub_glColor3fv() {
-}
-
-__attribute__((used)) void stub_glTexCoord2f() {
-}
-
-__attribute__((used)) void stub_glTexCoord2d() {
-}
-
-__attribute__((used)) void stub_glTexCoord1f() {
-}
-
-__attribute__((used)) void stub_glTexCoord3f() {
-}
-
-__attribute__((used)) void stub_glTexCoord4f() {
-}
-
-__attribute__((used)) void stub_glTexCoord2fv() {
-}
 
 __attribute__((used)) void stub_glTexCoord4fv() {
-}
-
-__attribute__((used)) void stub_glVertex2f() {
-}
-
-__attribute__((used)) void stub_glVertex3f() {
-}
-
-__attribute__((used)) void stub_glVertex4f() {
-}
-
-__attribute__((used)) void stub_glVertex2d() {
-}
-
-__attribute__((used)) void stub_glVertex3d() {
 }
 
 __attribute__((used)) void stub_glVertex2i() {
@@ -2726,43 +2281,7 @@ __attribute__((used)) void stub_glVertex2i() {
 __attribute__((used)) void stub_glVertex3i() {
 }
 
-__attribute__((used)) void stub_glVertex3iv() {
-}
-
-__attribute__((used)) void stub_glVertex3fv() {
-}
-
-__attribute__((used)) void stub_glVertex4fv() {
-}
-
-__attribute__((used)) void stub_glVertex2fv() {
-}
-
 __attribute__((used)) void stub_glLineStipple() {
-}
-
-__attribute__((used)) void stub_glLightfv() {
-}
-
-__attribute__((used)) void stub_glLightModelfv() {
-}
-
-__attribute__((used)) void stub_glMaterialfv() {
-}
-
-__attribute__((used)) void stub_glColorMaterial() {
-}
-
-__attribute__((used)) void stub_glFogf() {
-}
-
-__attribute__((used)) void stub_glFogfv() {
-}
-
-__attribute__((used)) void stub_glFogi() {
-}
-
-__attribute__((used)) void stub_glNormal3f() {
 }
 
 __attribute__((used)) void stub_glPointSizef() {
@@ -2798,15 +2317,6 @@ __attribute__((used)) void stub_glColor4d() {
 __attribute__((used)) void stub_glColor4s() {
 }
 
-__attribute__((used)) void stub_glTexEnvi() {
-}
-
-__attribute__((used)) void stub_glTexEnvf() {
-}
-
-__attribute__((used)) void stub_glTexEnvfv() {
-}
-
 __attribute__((used)) void stub_glTexGend() {
 }
 
@@ -2824,19 +2334,11 @@ __attribute__((used)) void stub_glClipPlane() {
 
 __attribute__((used)) void stub_glGetClipPlane() {
 }
-__attribute__((used)) void stub_glAlphaFunc() {
-}
 
 __attribute__((used)) void stub_glAreTexturesResident() {
 }
 
 __attribute__((used)) void stub_glBitmap() {
-}
-
-__attribute__((used)) void stub_glCallList() {
-}
-
-__attribute__((used)) void stub_glCallLists() {
 }
 
 __attribute__((used)) void stub_glClearIndex() {
@@ -2899,9 +2401,6 @@ __attribute__((used)) void stub_glColor4iv() {
 __attribute__((used)) void stub_glColor4sv() {
 }
 
-__attribute__((used)) void stub_glColor4ubv() {
-}
-
 __attribute__((used)) void stub_glColor4ui() {
 }
 
@@ -2917,9 +2416,6 @@ __attribute__((used)) void stub_glColor4usv() {
 __attribute__((used)) void stub_glCopyPixels() {
 }
 
-__attribute__((used)) void stub_glDeleteLists() {
-}
-
 __attribute__((used)) void stub_glEdgeFlag() {
 }
 
@@ -2927,9 +2423,6 @@ __attribute__((used)) void stub_glEdgeFlagPointer() {
 }
 
 __attribute__((used)) void stub_glEdgeFlagv() {
-}
-
-__attribute__((used)) void stub_glEndList() {
 }
 
 __attribute__((used)) void stub_glEvalCoord1d() {
@@ -2969,12 +2462,6 @@ __attribute__((used)) void stub_glEvalPoint2() {
 }
 
 __attribute__((used)) void stub_glFeedbackBuffer() {
-}
-
-__attribute__((used)) void stub_glFogiv() {
-}
-
-__attribute__((used)) void stub_glGenLists() {
 }
 
 __attribute__((used)) void stub_glGetLightiv() {
@@ -3058,30 +2545,6 @@ __attribute__((used)) void stub_glInitNames() {
 __attribute__((used)) void stub_glInterleavedArrays() {
 }
 
-__attribute__((used)) void stub_glIsList() {
-}
-
-__attribute__((used)) void stub_glLightf() {
-}
-
-__attribute__((used)) void stub_glLighti() {
-}
-
-__attribute__((used)) void stub_glLightiv() {
-}
-
-__attribute__((used)) void stub_glLightModelf() {
-}
-
-__attribute__((used)) void stub_glLightModeli() {
-}
-
-__attribute__((used)) void stub_glLightModeliv() {
-}
-
-__attribute__((used)) void stub_glListBase() {
-}
-
 __attribute__((used)) void stub_glLoadName() {
 }
 
@@ -3107,45 +2570,6 @@ __attribute__((used)) void stub_glMapGrid2d() {
 }
 
 __attribute__((used)) void stub_glMapGrid2f() {
-}
-
-__attribute__((used)) void stub_glMaterialf() {
-}
-
-__attribute__((used)) void stub_glMateriali() {
-}
-
-__attribute__((used)) void stub_glMaterialiv() {
-}
-
-__attribute__((used)) void stub_glNewList() {
-}
-
-__attribute__((used)) void stub_glNormal3b() {
-}
-
-__attribute__((used)) void stub_glNormal3bv() {
-}
-
-__attribute__((used)) void stub_glNormal3d() {
-}
-
-__attribute__((used)) void stub_glNormal3dv() {
-}
-
-__attribute__((used)) void stub_glNormal3fv() {
-}
-
-__attribute__((used)) void stub_glNormal3i() {
-}
-
-__attribute__((used)) void stub_glNormal3iv() {
-}
-
-__attribute__((used)) void stub_glNormal3s() {
-}
-
-__attribute__((used)) void stub_glNormal3sv() {
 }
 
 __attribute__((used)) void stub_glPassThrough() {
@@ -3277,12 +2701,6 @@ __attribute__((used)) void stub_glRectsv() {
 __attribute__((used)) void stub_glRenderMode() {
 }
 
-__attribute__((used)) void stub_glRotated() {
-}
-
-__attribute__((used)) void stub_glScaled() {
-}
-
 __attribute__((used)) void stub_glSelectBuffer() {
 }
 
@@ -3361,9 +2779,6 @@ __attribute__((used)) void stub_glTexCoord4s() {
 __attribute__((used)) void stub_glTexCoord4sv() {
 }
 
-__attribute__((used)) void stub_glTexEnviv() {
-}
-
 __attribute__((used)) void stub_glTexGendv() {
 }
 
@@ -3389,9 +2804,6 @@ __attribute__((used)) void stub_glVertex3dv() {
 }
 
 __attribute__((used)) void stub_glVertex3s() {
-}
-
-__attribute__((used)) void stub_glVertex3sv() {
 }
 
 __attribute__((used)) void stub_glVertex4d() {

@@ -252,6 +252,7 @@ void glTexSubImage2D(GLenum target,
                      const void * data) {
     if(!current_context) return;
     fp_flush_immediate_batch();
+#if LTW_ENABLE_PROBES
     // MathCode: 云黑闪诊断——lightmap 纹理（16x16 RGBA）每 tick 重传，
     // dump 首行亮度值验证 tick 上传内容是否异常。仅对 4 字节/像素格式读取，
     // 避免单通道/三通道上传时越界访问 p[1023]。
@@ -268,6 +269,7 @@ void glTexSubImage2D(GLenum target,
                          p[60], p[61], p[62], p[63],
                          p[1020], p[1021], p[1022], p[1023]);
     }
+#endif
     // 检查是否为深度纹理，需要在 swizzle_process_upload 之前检查
     bool is_depth = (format == GL_DEPTH_COMPONENT);
     // MC 1.12 的字形/unicode 纹理用 GL_BGRA + GL_UNSIGNED_INT_8_8_8_8_REV

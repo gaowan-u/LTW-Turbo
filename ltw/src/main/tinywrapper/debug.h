@@ -15,6 +15,7 @@
 #define POJAVLAUNCHER_DEBUG_H
 
 #include <stdbool.h>
+#include "ltw_probes.h"
 
 extern bool debug;
 

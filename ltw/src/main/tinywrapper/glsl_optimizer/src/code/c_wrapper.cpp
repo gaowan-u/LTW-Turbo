@@ -3,8 +3,16 @@
 //
 
 #include <cstring>
+#include <pthread.h>
 #include "c_wrapper.h"
 #include "GlslConvert.h"
+
+#ifndef LTW_ENABLE_PROBES
+#define LTW_ENABLE_PROBES 0
+#endif
+
+// 优化器内部使用全局 Mesa/GlslConvert 状态，串行化编译避免多线程竞争。
+static pthread_mutex_t ltw_optimize_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 GlslConvert::ShaderStage getStageForGlEnum(GLenum shader_type) {
     switch(shader_type) {
@@ -27,26 +35,33 @@ GlslConvert::OptimizationStruct optimizationStruct {}; // Default struct with ev
 
 
 __attribute((visibility("default"))) char *optimize_shader(char *source, GLenum type, int vGLSLVersion, int vTargetGLSLVersion) {
+    char *optimized_shader = nullptr;
+    pthread_mutex_lock(&ltw_optimize_mutex);
     GlslConvert& converter = GlslConvert::Instance();
     GlslConvert::ShaderStage stage = getStageForGlEnum(type);
     if(stage == GlslConvert::MESA_SHADER_NONE) {
+#if LTW_ENABLE_PROBES
         printf("Unknown shader type %x\n", type);
-        return nullptr;
+#endif
+    } else {
+        optimized_shader = converter.Optimize(
+                source,
+                stage,
+                GlslConvert::API_OPENGL_COMPAT,
+                GlslConvert::LANGUAGE_TARGET_GLSL,
+                vGLSLVersion,
+                vTargetGLSLVersion,
+                true,
+                optimizationStruct
+                );
+        if(converter.Failed()) {
+#if LTW_ENABLE_PROBES
+            printf("Shader conversion failed!\n%s\n", converter.GetLog().c_str());
+#endif
+            optimized_shader = nullptr;
+        }
     }
-    char * optimized_shader = converter.Optimize(
-            source,
-            stage,
-            GlslConvert::API_OPENGL_COMPAT,
-            GlslConvert::LANGUAGE_TARGET_GLSL,
-            vGLSLVersion,
-            vTargetGLSLVersion,
-            true,
-            optimizationStruct
-            );
-    if(converter.Failed()) {
-        printf("Shader conversion failed!\n%s\n", converter.GetLog().c_str());
-        return nullptr;
-    }
+    pthread_mutex_unlock(&ltw_optimize_mutex);
     return optimized_shader;
 }
 
