@@ -539,6 +539,9 @@ static GLfloat fp_alpha_ref = 0.0f;
 static bool fp_depth_mask = true;
 static bool fp_normalize_enabled = false;
 static bool fp_rescale_normal_enabled = false;
+// GLES 只有填充光栅化，没有桌面 GL_POLYGON_MODE；记录应用设置供查询返回，
+// 避免 glGetIntegerv(GL_POLYGON_MODE) 透传到 ES 驱动报 GL_INVALID_ENUM。
+static GLenum fp_polygon_mode = GL_FILL;
 // 箭矢满亮开关（config.json arrowFullBright，默认关）：开启后 RenderArrow 这类
 // 无顶点 lightmap 的 POSITION_TEX 绘制使用 (240,240) 而不是当前实体光照。
 static bool fp_arrow_full_bright = false;
@@ -1109,6 +1112,11 @@ void fp_set_fixed_lighting_cap(GLenum cap, bool enabled) {
 // glDepthMask 包装器通知
 void fp_set_depth_mask(bool enabled) { fp_depth_mask = enabled; }
 
+// glPolygonMode 包装器通知（GLES 仅支持 GL_FILL，记录 front 模式用于查询）
+void fp_set_polygon_mode(GLenum face, GLenum mode) {
+    if(face == GL_FRONT || face == GL_FRONT_AND_BACK) fp_polygon_mode = mode;
+}
+
 // 桌面固定管线状态查询模拟。返回 true 表示 pname 已由 LTW 的 CPU 跟踪状态
 // 回答，调用方不能再转发给 GLES（GLES 会报 GL_INVALID_ENUM 并保留旧值）。
 bool fp_query_fixed_state_int(GLenum pname, GLint* out) {
@@ -1134,6 +1142,11 @@ bool fp_query_fixed_state_int(GLenum pname, GLint* out) {
             return false;
         }
         case GL_DEPTH_WRITEMASK: *out = fp_depth_mask ? 1 : 0; return true;
+        case GL_POLYGON_MODE:
+            // 桌面 GL 返回 front/back 两个值；调用方（如 LWJGL glGetInteger）
+            // 通常只给一个 int 缓冲，这里只写第一个值避免越界。
+            *out = (GLint)fp_polygon_mode;
+            return true;
         case GL_LIGHT_MODEL_LOCAL_VIEWER:
             *out = fp_light_model_local_viewer ? 1 : 0;
             return true;

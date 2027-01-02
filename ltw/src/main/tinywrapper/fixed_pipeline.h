@@ -179,6 +179,7 @@ bool fp_query_fixed_state_int(GLenum pname, GLint* out);
 bool fp_query_fixed_state_float(GLenum pname, GLfloat* out);
 // glDepthMask 包装器通知
 void fp_set_depth_mask(bool enabled);
+void fp_set_polygon_mode(GLenum face, GLenum mode);
 
 // 混合状态 CPU 跟踪：glEnable/glDisable(GL_BLEND) 与
 // glBlendFunc/glBlendFuncSeparate 包装器通知。批次快照与状态对比依赖

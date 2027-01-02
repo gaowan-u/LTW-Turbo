@@ -725,6 +725,12 @@ void glPolygonOffset(GLfloat factor, GLfloat units) {
     fp_flush_immediate_batch();
     es3_functions.glPolygonOffset(factor, units);
 }
+void glPolygonMode(GLenum face, GLenum mode) {
+    if(!current_context) return;
+    // GLES 3.x 没有 glPolygonMode，只能光栅化为填充；记录状态供
+    // glGetIntegerv(GL_POLYGON_MODE) 返回，不转发给 ES 驱动。
+    fp_set_polygon_mode(face, mode);
+}
 void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
     if(!current_context) return;
     fp_flush_immediate_batch();
@@ -1060,6 +1066,26 @@ void glGetIntegerv(GLenum pname, GLint* data) {
             return;
         case GL_MAX_DRAW_BUFFERS:
             *data = current_context->max_drawbuffers;
+            break;
+        // 与 glGetString(GL_VERSION) 的 "3.3.0 LTW-Turbo" 保持一致。
+        // 不能透传 ES 的 3.2，否则 LWJGL 会按桌面 GL 3.2 分支查询
+        // GL_CONTEXT_PROFILE_MASK，在 ES 上得到 GL_INVALID_ENUM。
+        case GL_MAJOR_VERSION:
+            *data = 3;
+            break;
+        case GL_MINOR_VERSION:
+            *data = 3;
+            break;
+        // 桌面 GL 3.0+ 查询；ES 3.0/3.1 不认识，直接透传会报
+        // GL_INVALID_ENUM（日志中的 "@ Pre startup 1280" 来源之一）。
+        // LTW 没有调试上下文，返回 0。
+        case GL_CONTEXT_FLAGS:
+            *data = 0;
+            break;
+        // LWJGL 在 3.2+ 上会查询该 pname；ES 无此查询，透传报
+        // GL_INVALID_ENUM。LTW 支持固定管线，按兼容上下文回答。
+        case GL_CONTEXT_PROFILE_MASK:
+            *data = GL_CONTEXT_COMPATIBILITY_PROFILE_BIT;
             break;
         default:
             if(fp_get_matrix(pname, (GLfloat*)data)) break;

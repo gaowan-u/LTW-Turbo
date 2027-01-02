@@ -29,8 +29,6 @@ void stub_glFrontFace() {
 }
 void stub_glPointSize() {
 }
-void stub_glPolygonMode() {
-}
 void stub_glTexImage1D() {
 }
 void stub_glClear() {
