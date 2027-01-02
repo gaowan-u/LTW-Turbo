@@ -9,7 +9,7 @@
  *
  * 游戏探针请求到 GLES 不存在的函数时，返回空实现而不是
  * functionMissingAbort 直接中止；同时提供少量固定管线杂项入口
- * （glGetDoublev、glMaterial* 等）的桌面语义兜底。
+ * （glFog* 等）的桌面语义兜底。
  * 与 es3_overrides.h 中已实现入口重名的 stub 已移除（覆写表优先命中，
  * 这些 stub 永远不会被 resolve_stub 使用）；探针构建下 proc.c 会记录
  * 被 stub 兜底的未实现入口名（[STUB]）。
@@ -21,12 +21,6 @@
 
 // Fixed-pipeline fog is tracked for GLSL 1.20 compatibility shaders.
 // Light state is tracked by fixed_pipeline_gl.c.
-void glLightf(GLenum light, GLenum pname, GLfloat param) { (void)light; (void)pname; (void)param; }
-void glLighti(GLenum light, GLenum pname, GLint param) { (void)light; (void)pname; (void)param; }
-void glLightiv(GLenum light, GLenum pname, const GLint *params) { (void)light; (void)pname; (void)params; }
-void glLightModelf(GLenum pname, GLfloat param) { (void)pname; (void)param; }
-void glLightModeli(GLenum pname, GLint param) { (void)pname; (void)param; }
-void glLightModeliv(GLenum pname, const GLint *params) { (void)pname; (void)params; }
 void glFogf(GLenum pname, GLfloat param) { fp_fogf(pname, param); }
 void glFogfv(GLenum pname, const GLfloat *params) { fp_fogfv(pname, params); }
 void glFogi(GLenum pname, GLint param) { fp_fogi(pname, param); }
@@ -2290,9 +2284,6 @@ __attribute__((used)) void stub_glVertex3i() {
 __attribute__((used)) void stub_glLineStipple() {
 }
 
-__attribute__((used)) void stub_glMaterialfv() {
-}
-
 __attribute__((used)) void stub_glPointSizef() {
 }
 
@@ -2579,39 +2570,6 @@ __attribute__((used)) void stub_glMapGrid2d() {
 }
 
 __attribute__((used)) void stub_glMapGrid2f() {
-}
-
-__attribute__((used)) void stub_glMaterialf() {
-}
-
-__attribute__((used)) void stub_glMateriali() {
-}
-
-__attribute__((used)) void stub_glMaterialiv() {
-}
-
-__attribute__((used)) void stub_glNormal3b() {
-}
-
-__attribute__((used)) void stub_glNormal3bv() {
-}
-
-__attribute__((used)) void stub_glNormal3d() {
-}
-
-__attribute__((used)) void stub_glNormal3dv() {
-}
-
-__attribute__((used)) void stub_glNormal3i() {
-}
-
-__attribute__((used)) void stub_glNormal3iv() {
-}
-
-__attribute__((used)) void stub_glNormal3s() {
-}
-
-__attribute__((used)) void stub_glNormal3sv() {
 }
 
 __attribute__((used)) void stub_glPassThrough() {

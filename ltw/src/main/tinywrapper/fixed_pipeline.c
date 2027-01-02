@@ -28,7 +28,8 @@
 #define FP_MAX_STACK_DEPTH 32
 #define FP_MAX_VERTICES 65536
 #define FP_TEXENV_UNITS 3
-#define FP_STRIDE (3 + 4 + 2)          // pos3 + color4 + uv2
+#define FP_MAX_LIGHTS 8
+#define FP_STRIDE (3 + 4 + 2 + 3)      // pos3 + color4 + uv2 + normal3
 #define FP_VERTEX_BYTES (FP_STRIDE * sizeof(GLfloat))
 
 #define FP_ATTR_POS 0
@@ -59,7 +60,7 @@
 typedef struct {
     GLenum mode;
     uint32_t count;
-    uint32_t verts_off;    // 顶点数据偏移（pos3+color4+uv2 交错，FP_STRIDE）
+    uint32_t verts_off;    // 顶点数据偏移（pos3+color4+uv2+normal3 交错，FP_STRIDE）
 } dl_immediate_payload_t;
 
 // 客户端数组快照（abo == 0：CPU 指针，数据已拷贝，*_off 相对顶点基址；
@@ -136,6 +137,7 @@ typedef struct {
     GLsizei draw_count;    // 合并后的三角形索引总数
     bool use_color;        // 合并 op 的 uUseColor（格式一致才允许合并）
     bool gui_shading;      // 合并 op 是否走 GUI 物品光照（格式一致才允许合并）
+    bool normal_bound;     // 合并 VAO 是否绑定了逐顶点法线
     bool valid;            // 缓存已建立且属于当前 context
     bool attempted;        // 已尝试过合并（失败则回退旧路径，避免每帧重试）
     const void* ctx;       // 建立缓存的 context_t*
@@ -204,6 +206,7 @@ static bool dl_replay_dirty = true;      // 纹理等状态变化后，绘制前
 static bool dl_last_uuse_color = false;  // 上一次缓存绘制实际设置的 uUseColor
 static bool dl_last_gui_shading = false; // 上一次缓存绘制设置的 uGuiLighting
 static bool dl_last_uv1_active = false;  // 上一次缓存绘制设置的 fp_client_uv1_active
+static GLuint dl_last_lighting_revision = 0; // 上一次缓存绘制上传的光照状态版本
 static GLuint dl_current_vao = 0;        // MathCode: 批量回放期间当前绑定的 VAO，
                                          // 连续缓存 op 之间不再切回 fp_vao
 static bool dl_merge_enabled = true;     // MathCode: 整表合并开关（LTW_DL_MERGE）
@@ -242,17 +245,106 @@ static const char* fp_vertex_shader_src =
     "layout(location=3) in vec2 aUV1;\n"
     "layout(location=4) in vec3 aNormal;\n"
     "uniform mat4 uMVP;\n"
+    "uniform mat4 uModelView;\n"
     "uniform mat3 uNormalMatrix;\n"
     "uniform bool uNoFarClip;\n"
+    "uniform bool uUseColor;\n"
+    "uniform bool uLighting;\n"
+    "uniform vec4 uCurColor;\n"
+    "uniform bool uColorMaterial;\n"
+    "uniform int uColorMaterialMode;\n"
+    "uniform vec4 uMatAmbient;\n"
+    "uniform vec4 uMatDiffuse;\n"
+    "uniform vec4 uMatSpecular;\n"
+    "uniform vec4 uMatEmission;\n"
+    "uniform float uMatShininess;\n"
+    "uniform vec4 uLightModelAmbient;\n"
+    "uniform bool uLocalViewer;\n"
+    "uniform int uLightMask;\n"
+    "uniform vec4 uLightPos[8];\n"
+    "uniform vec4 uLightAmbient[8];\n"
+    "uniform vec4 uLightDiffuse[8];\n"
+    "uniform vec4 uLightSpecular[8];\n"
+    "uniform vec4 uLightAtten[8];\n"
+    "uniform vec4 uLightSpot[8];\n"
     "out vec4 vColor;\n"
     "out vec2 vUV;\n"
     "out vec2 vUV1;\n"
     "out vec3 vNormal;\n"
     "void main() {\n"
-    "    vColor = aColor;\n"
     "    vUV = aUV;\n"
     "    vUV1 = aUV1;\n"
-    "    vNormal = uNormalMatrix * aNormal;\n"
+    "    vec3 nIn = aNormal;\n"
+    "    if(dot(nIn, nIn) < 1.0e-12) nIn = vec3(0.0, 0.0, 1.0);\n"
+    "    vNormal = uNormalMatrix * nIn;\n"
+    "    if(dot(vNormal, vNormal) < 1.0e-12) vNormal = vec3(0.0, 0.0, 1.0);\n"
+    "    if(uLighting) {\n"
+    "        vec4 baseColor = uUseColor ? aColor : uCurColor;\n"
+    "        vec4 matAmb = uMatAmbient;\n"
+    "        vec4 matDiff = uMatDiffuse;\n"
+    "        vec4 matSpec = uMatSpecular;\n"
+    "        vec4 matEmis = uMatEmission;\n"
+    "        if(uColorMaterial) {\n"
+    "            if(uColorMaterialMode == 4) { matAmb = baseColor; matDiff = baseColor; }\n"
+    "            else if(uColorMaterialMode == 0) matAmb = baseColor;\n"
+    "            else if(uColorMaterialMode == 1) matDiff = baseColor;\n"
+    "            else if(uColorMaterialMode == 2) matSpec = baseColor;\n"
+    "            else if(uColorMaterialMode == 3) matEmis = baseColor;\n"
+    "        }\n"
+    "        vec3 N = normalize(vNormal);\n"
+    "        vec4 eye4 = uModelView * aPos;\n"
+    "        vec3 eyePos = eye4.w != 0.0 ? eye4.xyz / eye4.w : eye4.xyz;\n"
+    "        vec3 lit = matEmis.rgb + uLightModelAmbient.rgb * matAmb.rgb;\n"
+    "        for(int i = 0; i < 8; i++) {\n"
+    "            if((uLightMask & (1 << i)) == 0) continue;\n"
+    "            vec4 lp = uLightPos[i];\n"
+    "            vec3 L;\n"
+    "            float atten = 1.0;\n"
+    "            if(lp.w == 0.0) {\n"
+    "                L = normalize(lp.xyz);\n"
+    "            } else {\n"
+    "                vec3 toLight = lp.xyz - eyePos;\n"
+    "                float dist = length(toLight);\n"
+    "                if(dist > 1.0e-6) L = toLight / dist;\n"
+    "                else L = vec3(0.0, 0.0, 1.0);\n"
+    "                vec4 att = uLightAtten[i];\n"
+    "                float d = att.x + att.y * dist + att.z * dist * dist;\n"
+    "                atten = d > 0.0 ? 1.0 / d : 0.0;\n"
+    "                if(att.w > -0.9999) {\n"
+    "                    vec4 spot = uLightSpot[i];\n"
+    "                    vec3 spotDir = normalize(spot.xyz);\n"
+    "                    float sc = dot(-L, spotDir);\n"
+    "                    if(sc < att.w) atten = 0.0;\n"
+    "                    else if(att.w < 0.9999) {\n"
+    "                        float t = clamp((sc - att.w) / (1.0 - att.w), 0.0, 1.0);\n"
+    "                        atten *= (t > 0.0) ? pow(t, max(spot.w, 0.0)) : 0.0;\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "            float ndotl = max(dot(N, L), 0.0);\n"
+    "            lit += atten * (matAmb.rgb * uLightAmbient[i].rgb +\n"
+    "                            matDiff.rgb * uLightDiffuse[i].rgb * ndotl);\n"
+    "            if(ndotl > 0.0) {\n"
+    "                vec3 V = vec3(0.0, 0.0, 1.0);\n"
+    "                if(uLocalViewer) {\n"
+    "                    float eyeLen = length(eyePos);\n"
+    "                    if(eyeLen > 1.0e-6) V = -eyePos / eyeLen;\n"
+    "                }\n"
+    "                vec3 hv = L + V;\n"
+    "                float hlen = length(hv);\n"
+    "                if(hlen > 1.0e-6) {\n"
+    "                    vec3 H = hv / hlen;\n"
+    "                    float ndoth = max(dot(N, H), 0.0);\n"
+    "                    float spec = 0.0;\n"
+    "                    if(ndoth > 0.0) spec = (uMatShininess > 0.0) ? pow(ndoth, uMatShininess) : 1.0;\n"
+    "                    lit += atten * matSpec.rgb * uLightSpecular[i].rgb * spec;\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "        vColor = vec4(min(lit, vec3(1.0)), matDiff.a);\n"
+    "    } else {\n"
+    "        vColor = aColor;\n"
+    "    }\n"
     "    gl_Position = uMVP * aPos;\n"
     // 末地天空盒角点在低渲染距离下会超出天空投影远平面（原版 MC-41822）。
     // 仅对该笔绘制把 z 夹到远平面内，x/y/w 不变，投影几何与正常距离一致。
@@ -290,6 +382,7 @@ static const char* fp_fragment_shader_tpl =
     "uniform bool uGuiLighting;\n"
     "uniform vec3 uGuiLight0;\n"
     "uniform vec3 uGuiLight1;\n"
+    "uniform bool uLighting;\n"
     "out vec4 fragColor;\n"
     "void main() {\n"
     "    vec4 c = vec4(1.0);\n"
@@ -298,7 +391,7 @@ static const char* fp_fragment_shader_tpl =
     "        if(uSingle) c = vec4(t.r, t.r, t.r, t.r);\n"
     "        else c = t;\n"
     "    }\n"
-    "    vec4 vc = uUseColor ? vColor : uColor;\n"
+    "    vec4 vc = (uUseColor || uLighting) ? vColor : uColor;\n"
     "    vec4 fc = c * vc;\n"
     "    if(uLightTint) fc.rgb = mix(fc.rgb, uLightColor.rgb, uLightColor.a);\n"
     "    if(uGuiLighting) {\n"
@@ -364,10 +457,31 @@ static GLint fp_guilighting_loc = -1;
 static GLint fp_guilight0_loc = -1;
 static GLint fp_guilight1_loc = -1;
 static GLint fp_nofarclip_loc = -1;
+static GLint fp_lighting_loc = -1;
+static GLint fp_curcolor_loc = -1;
+static GLint fp_modelview_loc = -1;
+static GLint fp_colormaterial_loc = -1;
+static GLint fp_colormaterialmode_loc = -1;
+static GLint fp_localviewer_loc = -1;
+static GLint fp_matambient_loc = -1;
+static GLint fp_matdiffuse_loc = -1;
+static GLint fp_matspecular_loc = -1;
+static GLint fp_matemsision_loc = -1;
+static GLint fp_matshininess_loc = -1;
+static GLint fp_lightmodelambient_loc = -1;
+static GLint fp_lightmask_loc = -1;
+static GLint fp_lightpos_loc = -1;
+static GLint fp_lightambient_loc = -1;
+static GLint fp_lightdiffuse_loc = -1;
+static GLint fp_lightspecular_loc = -1;
+static GLint fp_lightatten_loc = -1;
+static GLint fp_lightspot_loc = -1;
 static GLuint fp_vbo = 0;
 static GLuint fp_vbo_pos = 0;
 static GLuint fp_vbo_color = 0;
-static GLuint fp_vbo_uv = 0;static GLuint fp_vao = 0;
+static GLuint fp_vbo_uv = 0;
+static GLuint fp_vbo_normal = 0;
+static GLuint fp_vao = 0;
 // 显示列表回放客户端索引时使用的 scratch EBO（随 context 重建）
 static GLuint fp_index_ebo = 0;
 static GLsizeiptr fp_index_ebo_cap = 0;
@@ -406,6 +520,11 @@ static GLfloat fp_last_gui_normal[9];
 static GLfloat fp_last_gui_light0[3];
 static GLfloat fp_last_gui_light1[3];
 static GLint fp_last_nofarclip = -1;
+static GLint fp_last_lighting = -1;
+static GLfloat fp_last_modelview[FP_MATRIX_SIZE];
+static GLfloat fp_last_curcolor[4];
+static bool fp_last_modelview_valid = false;
+static bool fp_last_curcolor_valid = false;
 // 本次固定管线绘制是否为末地天空盒（关闭远平面裁剪，见 fp_is_end_sky_quad）
 static bool fp_draw_nofarclip = false;
 
@@ -475,6 +594,8 @@ static GLenum fp_batch_blend_dfactor_rgb = GL_ZERO;
 static GLenum fp_batch_blend_sfactor_alpha = GL_ONE;
 static GLenum fp_batch_blend_dfactor_alpha = GL_ZERO;
 static GLfloat fp_batch_mvp[FP_MATRIX_SIZE];
+static GLfloat fp_batch_proj[FP_MATRIX_SIZE];
+static GLfloat fp_batch_model[FP_MATRIX_SIZE];
 // strip 图元批处理：每段 glBegin/glEnd 的起始顶点偏移，提交时用
 // GL_PRIMITIVE_RESTART_FIXED_INDEX 断开，避免把两个字形的 strip 连成一条
 // 大 strip 画出对角线。QUADS/LINES/TRIANGLES 不需要断开。
@@ -609,21 +730,35 @@ static bool fp_client_texcoord_enabled = false;
 static bool fp_client_color_enabled = false;
 static bool fp_client_normal_enabled = false;
 
-// GUI 标准物品光照状态。方向位置在 glLight(GL_POSITION) 调用时按
-// 当时的 MODELVIEW 变换到 eye space；只有 RenderHelper 的 GUI 旋转向量、
-// 正交投影、GL_LIGHTING 与 ITEM 法线同时成立时才对图标启用漫反射。
+// 固定管线光照状态（GL_LIGHTING/GL_LIGHT0..7/材质/GL_COLOR_MATERIAL）。
+// 方向光位置在 glLight(GL_POSITION) 调用时按当时的 MODELVIEW 变换到 eye
+// space；GUI 标准物品光照（fp_gui_standard_lighting）与通用顶点光照共用
+// 这些状态，通用光照由默认 shader 的顶点阶段计算。
 static bool fp_lighting_enabled = false;
-static bool fp_light_enabled[2] = {false, false};
-static GLfloat fp_light_position[2][3];
-static bool fp_light_position_valid[2] = {false, false};
-static GLfloat fp_light_diffuse[2][3];
-static GLfloat fp_light_ambient[2][3];
-static GLfloat fp_light_specular[2][3];
-static bool fp_light_diffuse_valid[2] = {false, false};
-static bool fp_light_ambient_valid[2] = {false, false};
-static bool fp_light_specular_valid[2] = {false, false};
-static GLfloat fp_light_model_ambient[3];
+static bool fp_light_enabled[FP_MAX_LIGHTS];
+static GLfloat fp_light_position[FP_MAX_LIGHTS][3];
+static bool fp_light_position_valid[FP_MAX_LIGHTS];
+static GLfloat fp_light_pos_eye[FP_MAX_LIGHTS][4];
+static GLfloat fp_light_diffuse[FP_MAX_LIGHTS][4];
+static GLfloat fp_light_ambient[FP_MAX_LIGHTS][4];
+static GLfloat fp_light_specular[FP_MAX_LIGHTS][4];
+static bool fp_light_diffuse_valid[FP_MAX_LIGHTS];
+static bool fp_light_ambient_valid[FP_MAX_LIGHTS];
+static bool fp_light_specular_valid[FP_MAX_LIGHTS];
+static GLfloat fp_light_atten[FP_MAX_LIGHTS][4];   // const,linear,quad,cos(cutoff)
+static GLfloat fp_light_spot[FP_MAX_LIGHTS][4];    // dir xyz, exponent
+static GLfloat fp_light_model_ambient[4];
 static bool fp_light_model_ambient_valid = false;
+static bool fp_light_model_local_viewer = false;
+static bool fp_light_model_two_side = false;
+static GLfloat fp_mat_ambient[4];
+static GLfloat fp_mat_diffuse[4];
+static GLfloat fp_mat_specular[4];
+static GLfloat fp_mat_emission[4];
+static GLfloat fp_mat_shininess = 0.0f;
+static GLfloat fp_current_normal[3] = {0.0f, 0.0f, 1.0f};
+static GLuint fp_lighting_revision = 1;
+static GLuint fp_lighting_uploaded_revision = 0;
 static bool fp_gui_item_shading_active = false;
 #if LTW_ENABLE_PROBES
 static unsigned fp_gui_item_trace_count = 0;
@@ -683,6 +818,7 @@ static uint32_t fp_texfmt_epoch = 1;
 
 // 前向声明
 static int fp_texenv_unit_index(GLenum unit);
+static size_t fp_type_bytes(GLenum type);
 static void fp_set_default_uniforms(void);
 static void fp_refresh_bound_texture(void);
 static void fp_batch_begin(void);
@@ -730,6 +866,12 @@ static void fp_normal_matrix(GLfloat out[9]) {
 static GLint fp_last_guilighting = -1;
 static bool fp_color_material_enabled = false;
 static bool fp_color_material_configured = false;
+static GLenum fp_color_material_mode = GL_AMBIENT_AND_DIFFUSE;
+
+static void fp_lighting_dirty(void) {
+    fp_lighting_revision++;
+    if(fp_lighting_revision == 0) fp_lighting_revision = 1;
+}
 
 static bool fp_is_orthographic_projection(void) {
     const GLfloat* projection = fp_matrix_stack[FP_MATRIX_PROJECTION]
@@ -924,12 +1066,23 @@ static void fp_trace_gui_item(GLsizei count, bool orthographic, bool standard_li
 #endif
 
 void fp_set_fixed_lighting_cap(GLenum cap, bool enabled) {
-    if(cap == GL_LIGHTING) fp_lighting_enabled = enabled;
-    else if(cap == GL_LIGHT0) fp_light_enabled[0] = enabled;
-    else if(cap == GL_LIGHT1) fp_light_enabled[1] = enabled;
-    else if(cap == GL_COLOR_MATERIAL) fp_color_material_enabled = enabled;
-    else if(cap == GL_NORMALIZE) fp_normalize_enabled = enabled;
-    else if(cap == GL_RESCALE_NORMAL) fp_rescale_normal_enabled = enabled;
+    if(cap == GL_LIGHTING) {
+        fp_lighting_enabled = enabled;
+        fp_lighting_dirty();
+    } else if(cap >= GL_LIGHT0 && cap <= GL_LIGHT7) {
+        int index = (int)(cap - GL_LIGHT0);
+        if(index >= 0 && index < FP_MAX_LIGHTS) {
+            fp_light_enabled[index] = enabled;
+            fp_lighting_dirty();
+        }
+    } else if(cap == GL_COLOR_MATERIAL) {
+        fp_color_material_enabled = enabled;
+        fp_lighting_dirty();
+    } else if(cap == GL_NORMALIZE) {
+        fp_normalize_enabled = enabled;
+    } else if(cap == GL_RESCALE_NORMAL) {
+        fp_rescale_normal_enabled = enabled;
+    }
 }
 
 // glDepthMask 包装器通知
@@ -949,7 +1102,23 @@ bool fp_query_fixed_state_int(GLenum pname, GLint* out) {
         case GL_ALPHA_TEST:      *out = fp_alpha_test ? 1 : 0; return true;
         case GL_ALPHA_TEST_FUNC: *out = (GLint)fp_alpha_test_func; return true;
         case GL_LIGHTING:        *out = fp_lighting_enabled ? 1 : 0; return true;
+        case GL_COLOR_MATERIAL:  *out = fp_color_material_enabled ? 1 : 0; return true;
+        case GL_LIGHT0: case GL_LIGHT1: case GL_LIGHT2: case GL_LIGHT3:
+        case GL_LIGHT4: case GL_LIGHT5: case GL_LIGHT6: case GL_LIGHT7: {
+            int index = (int)(pname - GL_LIGHT0);
+            if(index >= 0 && index < FP_MAX_LIGHTS) {
+                *out = fp_light_enabled[index] ? 1 : 0;
+                return true;
+            }
+            return false;
+        }
         case GL_DEPTH_WRITEMASK: *out = fp_depth_mask ? 1 : 0; return true;
+        case GL_LIGHT_MODEL_LOCAL_VIEWER:
+            *out = fp_light_model_local_viewer ? 1 : 0;
+            return true;
+        case GL_LIGHT_MODEL_TWO_SIDE:
+            *out = fp_light_model_two_side ? 1 : 0;
+            return true;
         case GL_NORMALIZE:       *out = fp_normalize_enabled ? 1 : 0; return true;
         case GL_RESCALE_NORMAL:  *out = fp_rescale_normal_enabled ? 1 : 0; return true;
         case GL_CURRENT_PROGRAM:
@@ -976,20 +1145,22 @@ bool fp_query_fixed_state_float(GLenum pname, GLfloat* out) {
 void fp_set_color_material(GLenum face, GLenum mode) {
     fp_color_material_configured = (face == GL_FRONT_AND_BACK &&
                                     mode == GL_AMBIENT_AND_DIFFUSE);
+    fp_color_material_mode = mode;
+    fp_lighting_dirty();
 }
 
 void fp_lightfv(GLenum light, GLenum pname, const GLfloat* params) {
-    if(!params || (light != GL_LIGHT0 && light != GL_LIGHT1)) return;
-    int index = (light == GL_LIGHT0) ? 0 : 1;
-    if(pname == GL_DIFFUSE) {
-        memcpy(fp_light_diffuse[index], params, 3 * sizeof(GLfloat));
-        fp_light_diffuse_valid[index] = true;
-    } else if(pname == GL_AMBIENT) {
-        memcpy(fp_light_ambient[index], params, 3 * sizeof(GLfloat));
-        fp_light_ambient_valid[index] = true;
-    } else if(pname == GL_SPECULAR) {
-        memcpy(fp_light_specular[index], params, 3 * sizeof(GLfloat));
-        fp_light_specular_valid[index] = true;
+    if(!params || light < GL_LIGHT0 || light > GL_LIGHT7) return;
+    int index = (int)(light - GL_LIGHT0);
+    if(index < 0 || index >= FP_MAX_LIGHTS) return;
+    if(pname == GL_DIFFUSE || pname == GL_AMBIENT || pname == GL_SPECULAR) {
+        GLfloat* dst = (pname == GL_DIFFUSE) ? fp_light_diffuse[index]
+                      : (pname == GL_AMBIENT) ? fp_light_ambient[index]
+                                               : fp_light_specular[index];
+        memcpy(dst, params, 4 * sizeof(GLfloat));
+        if(pname == GL_DIFFUSE) fp_light_diffuse_valid[index] = true;
+        else if(pname == GL_AMBIENT) fp_light_ambient_valid[index] = true;
+        else fp_light_specular_valid[index] = true;
     } else if(pname == GL_POSITION) {
         const GLfloat* m = fp_matrix_stack[FP_MATRIX_MODELVIEW]
                                               [fp_matrix_top[FP_MATRIX_MODELVIEW]];
@@ -997,22 +1168,120 @@ void fp_lightfv(GLenum light, GLenum pname, const GLfloat* params) {
         GLfloat eye_x = m[0] * x + m[4] * y + m[8] * z + m[12] * w;
         GLfloat eye_y = m[1] * x + m[5] * y + m[9] * z + m[13] * w;
         GLfloat eye_z = m[2] * x + m[6] * y + m[10] * z + m[14] * w;
-        GLfloat length = sqrtf(eye_x * eye_x + eye_y * eye_y + eye_z * eye_z);
-        if(w == 0.0f && length > 1.0e-8f) {
-            fp_light_position[index][0] = eye_x / length;
-            fp_light_position[index][1] = eye_y / length;
-            fp_light_position[index][2] = eye_z / length;
-            fp_light_position_valid[index] = true;
+        GLfloat eye_w = m[3] * x + m[7] * y + m[11] * z + m[15] * w;
+        if(w == 0.0f) {
+            GLfloat length = sqrtf(eye_x * eye_x + eye_y * eye_y + eye_z * eye_z);
+            if(length > 1.0e-8f) {
+                fp_light_pos_eye[index][0] = eye_x / length;
+                fp_light_pos_eye[index][1] = eye_y / length;
+                fp_light_pos_eye[index][2] = eye_z / length;
+                fp_light_pos_eye[index][3] = 0.0f;
+                fp_light_position[index][0] = eye_x / length;
+                fp_light_position[index][1] = eye_y / length;
+                fp_light_position[index][2] = eye_z / length;
+                fp_light_position_valid[index] = true;
+            } else {
+                fp_light_pos_eye[index][0] = 0.0f;
+                fp_light_pos_eye[index][1] = 0.0f;
+                fp_light_pos_eye[index][2] = 1.0f;
+                fp_light_pos_eye[index][3] = 0.0f;
+                fp_light_position_valid[index] = false;
+            }
+        } else if(fabsf(eye_w) > 1.0e-8f) {
+            fp_light_pos_eye[index][0] = eye_x / eye_w;
+            fp_light_pos_eye[index][1] = eye_y / eye_w;
+            fp_light_pos_eye[index][2] = eye_z / eye_w;
+            fp_light_pos_eye[index][3] = 1.0f;
+            fp_light_position_valid[index] = false;
         } else {
+            fp_light_pos_eye[index][0] = 0.0f;
+            fp_light_pos_eye[index][1] = 0.0f;
+            fp_light_pos_eye[index][2] = 0.0f;
+            fp_light_pos_eye[index][3] = 1.0f;
             fp_light_position_valid[index] = false;
         }
+    } else if(pname == GL_SPOT_DIRECTION) {
+        const GLfloat* m = fp_matrix_stack[FP_MATRIX_MODELVIEW]
+                                              [fp_matrix_top[FP_MATRIX_MODELVIEW]];
+        GLfloat x = params[0], y = params[1], z = params[2];
+        GLfloat dx = m[0] * x + m[4] * y + m[8] * z;
+        GLfloat dy = m[1] * x + m[5] * y + m[9] * z;
+        GLfloat dz = m[2] * x + m[6] * y + m[10] * z;
+        GLfloat length = sqrtf(dx * dx + dy * dy + dz * dz);
+        if(length > 1.0e-8f) {
+            fp_light_spot[index][0] = dx / length;
+            fp_light_spot[index][1] = dy / length;
+            fp_light_spot[index][2] = dz / length;
+        } else {
+            fp_light_spot[index][0] = 0.0f;
+            fp_light_spot[index][1] = 0.0f;
+            fp_light_spot[index][2] = -1.0f;
+        }
+    } else if(pname == GL_SPOT_EXPONENT) {
+        fp_light_spot[index][3] = params[0] < 0.0f ? 0.0f : params[0];
+    } else if(pname == GL_SPOT_CUTOFF) {
+        GLfloat cutoff = params[0];
+        if(cutoff >= 180.0f) {
+            fp_light_atten[index][3] = -1.0f;
+        } else {
+            if(cutoff < 0.0f) cutoff = 0.0f;
+            fp_light_atten[index][3] =
+                cosf(cutoff * 3.14159265358979f / 180.0f);
+        }
+    } else if(pname == GL_CONSTANT_ATTENUATION) {
+        fp_light_atten[index][0] = params[0];
+    } else if(pname == GL_LINEAR_ATTENUATION) {
+        fp_light_atten[index][1] = params[0];
+    } else if(pname == GL_QUADRATIC_ATTENUATION) {
+        fp_light_atten[index][2] = params[0];
+    } else {
+        return;
     }
+    fp_lighting_dirty();
 }
 
 void fp_light_modelfv(GLenum pname, const GLfloat* params) {
-    if(pname != GL_LIGHT_MODEL_AMBIENT || !params) return;
-    memcpy(fp_light_model_ambient, params, 3 * sizeof(GLfloat));
-    fp_light_model_ambient_valid = true;
+    if(!params) return;
+    if(pname == GL_LIGHT_MODEL_AMBIENT) {
+        memcpy(fp_light_model_ambient, params, 4 * sizeof(GLfloat));
+        fp_light_model_ambient_valid = true;
+    } else if(pname == GL_LIGHT_MODEL_LOCAL_VIEWER) {
+        fp_light_model_local_viewer = (params[0] != 0.0f);
+    } else if(pname == GL_LIGHT_MODEL_TWO_SIDE) {
+        fp_light_model_two_side = (params[0] != 0.0f);
+    } else {
+        return;
+    }
+    fp_lighting_dirty();
+}
+
+void fp_materialfv(GLenum face, GLenum pname, const GLfloat* params) {
+    (void)face;
+    if(!params) return;
+    switch(pname) {
+        case GL_AMBIENT:
+            memcpy(fp_mat_ambient, params, 4 * sizeof(GLfloat));
+            break;
+        case GL_DIFFUSE:
+            memcpy(fp_mat_diffuse, params, 4 * sizeof(GLfloat));
+            break;
+        case GL_SPECULAR:
+            memcpy(fp_mat_specular, params, 4 * sizeof(GLfloat));
+            break;
+        case GL_EMISSION:
+            memcpy(fp_mat_emission, params, 4 * sizeof(GLfloat));
+            break;
+        case GL_AMBIENT_AND_DIFFUSE:
+            memcpy(fp_mat_ambient, params, 4 * sizeof(GLfloat));
+            memcpy(fp_mat_diffuse, params, 4 * sizeof(GLfloat));
+            break;
+        case GL_SHININESS:
+            fp_mat_shininess = params[0] < 0.0f ? 0.0f : params[0];
+            break;
+        default:
+            return;
+    }
+    fp_lighting_dirty();
 }
 
 static void fp_mat_identity(GLfloat* m) {
@@ -1123,6 +1392,9 @@ static void fp_immediate_push(GLfloat x, GLfloat y, GLfloat z) {
     v[6] = fp_current_color[3];
     v[7] = fp_current_texcoord[0];
     v[8] = fp_current_texcoord[1];
+    v[9] = fp_current_normal[0];
+    v[10] = fp_current_normal[1];
+    v[11] = fp_current_normal[2];
     fp_immediate_count++;
 }
 
@@ -1217,6 +1489,25 @@ static void fp_ensure_program(void) {
     fp_guilight0_loc = es3_functions.glGetUniformLocation(prog, "uGuiLight0");
     fp_guilight1_loc = es3_functions.glGetUniformLocation(prog, "uGuiLight1");
     fp_nofarclip_loc = es3_functions.glGetUniformLocation(prog, "uNoFarClip");
+    fp_lighting_loc = es3_functions.glGetUniformLocation(prog, "uLighting");
+    fp_curcolor_loc = es3_functions.glGetUniformLocation(prog, "uCurColor");
+    fp_modelview_loc = es3_functions.glGetUniformLocation(prog, "uModelView");
+    fp_colormaterial_loc = es3_functions.glGetUniformLocation(prog, "uColorMaterial");
+    fp_colormaterialmode_loc = es3_functions.glGetUniformLocation(prog, "uColorMaterialMode");
+    fp_localviewer_loc = es3_functions.glGetUniformLocation(prog, "uLocalViewer");
+    fp_matambient_loc = es3_functions.glGetUniformLocation(prog, "uMatAmbient");
+    fp_matdiffuse_loc = es3_functions.glGetUniformLocation(prog, "uMatDiffuse");
+    fp_matspecular_loc = es3_functions.glGetUniformLocation(prog, "uMatSpecular");
+    fp_matemsision_loc = es3_functions.glGetUniformLocation(prog, "uMatEmission");
+    fp_matshininess_loc = es3_functions.glGetUniformLocation(prog, "uMatShininess");
+    fp_lightmodelambient_loc = es3_functions.glGetUniformLocation(prog, "uLightModelAmbient");
+    fp_lightmask_loc = es3_functions.glGetUniformLocation(prog, "uLightMask");
+    fp_lightpos_loc = es3_functions.glGetUniformLocation(prog, "uLightPos[0]");
+    fp_lightambient_loc = es3_functions.glGetUniformLocation(prog, "uLightAmbient[0]");
+    fp_lightdiffuse_loc = es3_functions.glGetUniformLocation(prog, "uLightDiffuse[0]");
+    fp_lightspecular_loc = es3_functions.glGetUniformLocation(prog, "uLightSpecular[0]");
+    fp_lightatten_loc = es3_functions.glGetUniformLocation(prog, "uLightAtten[0]");
+    fp_lightspot_loc = es3_functions.glGetUniformLocation(prog, "uLightSpot[0]");
 #if LTW_ENABLE_PROBES
     // [LOC] 一次性打印全部 uniform location——诊断驱动 uniform 布局/重定位
     LTW_ERROR_PRINTF("[LOC] mvp=%d tex=%d usetex=%d usecolor=%d color=%d "
@@ -1232,6 +1523,7 @@ static void fp_ensure_program(void) {
     es3_functions.glGenBuffers(1, &fp_vbo_pos);
     es3_functions.glGenBuffers(1, &fp_vbo_color);
     es3_functions.glGenBuffers(1, &fp_vbo_uv);
+    es3_functions.glGenBuffers(1, &fp_vbo_normal);
     es3_functions.glGenVertexArrays(1, &fp_vao);
     es3_functions.glGenBuffers(1, &fp_index_ebo);
     es3_functions.glGenBuffers(1, &fp_batch_ebo);
@@ -1379,12 +1671,14 @@ static void fp_flush_immediate(void) {
         es3_functions.glEnableVertexAttribArray(FP_ATTR_COLOR);
         es3_functions.glEnableVertexAttribArray(FP_ATTR_UV);
         es3_functions.glDisableVertexAttribArray(FP_ATTR_UV1);
-        es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
+        es3_functions.glEnableVertexAttribArray(FP_ATTR_NORMAL);
         es3_functions.glVertexAttribPointer(FP_ATTR_POS, 3, GL_FLOAT, GL_FALSE, FP_VERTEX_BYTES, NULL);
         es3_functions.glVertexAttribPointer(FP_ATTR_COLOR, 4, GL_FLOAT, GL_FALSE, FP_VERTEX_BYTES,
                                             (const void*)(3 * sizeof(GLfloat)));
         es3_functions.glVertexAttribPointer(FP_ATTR_UV, 2, GL_FLOAT, GL_FALSE, FP_VERTEX_BYTES,
                                             (const void*)(7 * sizeof(GLfloat)));
+        es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, GL_FLOAT, GL_FALSE, FP_VERTEX_BYTES,
+                                            (const void*)(9 * sizeof(GLfloat)));
         // 直接改写了 fp_vao 的 attribute 启用状态，缓存失效
         fp_invalidate_attr_cache();
     }
@@ -1462,9 +1756,13 @@ static void fp_batch_begin(void) {
     fp_batch_blend_dfactor_rgb = fp_blend_dfactor_rgb;
     fp_batch_blend_sfactor_alpha = fp_blend_sfactor_alpha;
     fp_batch_blend_dfactor_alpha = fp_blend_dfactor_alpha;
-    fp_mat_mul(fp_batch_mvp,
-               fp_matrix_stack[FP_MATRIX_PROJECTION][fp_matrix_top[FP_MATRIX_PROJECTION]],
-               fp_matrix_stack[FP_MATRIX_MODELVIEW][fp_matrix_top[FP_MATRIX_MODELVIEW]]);
+    const GLfloat* batch_proj =
+        fp_matrix_stack[FP_MATRIX_PROJECTION][fp_matrix_top[FP_MATRIX_PROJECTION]];
+    const GLfloat* batch_model =
+        fp_matrix_stack[FP_MATRIX_MODELVIEW][fp_matrix_top[FP_MATRIX_MODELVIEW]];
+    memcpy(fp_batch_proj, batch_proj, sizeof(fp_batch_proj));
+    memcpy(fp_batch_model, batch_model, sizeof(fp_batch_model));
+    fp_mat_mul(fp_batch_mvp, batch_proj, batch_model);
 }
 
 // 当前状态与批次快照是否一致（不一致则下一个 glBegin 必须拆分批次）
@@ -1558,9 +1856,10 @@ void fp_flush_immediate_batch(void) {
     fp_blend_dfactor_rgb = fp_batch_blend_dfactor_rgb;
     fp_blend_sfactor_alpha = fp_batch_blend_sfactor_alpha;
     fp_blend_dfactor_alpha = fp_batch_blend_dfactor_alpha;
-    fp_mat_identity(fp_matrix_stack[FP_MATRIX_PROJECTION][fp_matrix_top[FP_MATRIX_PROJECTION]]);
+    memcpy(fp_matrix_stack[FP_MATRIX_PROJECTION][fp_matrix_top[FP_MATRIX_PROJECTION]],
+           fp_batch_proj, sizeof(fp_batch_proj));
     memcpy(fp_matrix_stack[FP_MATRIX_MODELVIEW][fp_matrix_top[FP_MATRIX_MODELVIEW]],
-           fp_batch_mvp, sizeof(fp_batch_mvp));
+           fp_batch_model, sizeof(fp_batch_model));
 
     // strip 图元：给每段 glBegin/glEnd 生成 段内索引 + 0xFFFFFFFF 重启索引，
     // 一次 glDrawElements 画完整批，段与段之间不会连出多余三角形。
@@ -1686,7 +1985,14 @@ void fp_init(void) {
     fp_lightmap_loc = fp_uselightmap_loc = fp_lightmapuv_loc = -1;
     fp_color_loc = fp_alphafunc_loc = fp_alpharef_loc = fp_single_loc = -1;
     fp_normalmatrix_loc = fp_guilighting_loc = fp_guilight0_loc = fp_guilight1_loc = -1;
-    fp_vbo = fp_vbo_pos = fp_vbo_color = fp_vbo_uv = fp_vao = 0;
+    fp_nofarclip_loc = fp_lighting_loc = fp_curcolor_loc = fp_modelview_loc = -1;
+    fp_colormaterial_loc = fp_colormaterialmode_loc = fp_localviewer_loc = -1;
+    fp_matambient_loc = fp_matdiffuse_loc = fp_matspecular_loc = -1;
+    fp_matemsision_loc = fp_matshininess_loc = fp_lightmodelambient_loc = -1;
+    fp_lightmask_loc = fp_lightpos_loc = fp_lightambient_loc = -1;
+    fp_lightdiffuse_loc = fp_lightspecular_loc = -1;
+    fp_lightatten_loc = fp_lightspot_loc = -1;
+    fp_vbo = fp_vbo_pos = fp_vbo_color = fp_vbo_uv = fp_vbo_normal = fp_vao = 0;
     fp_actual_program = 0;
     fp_app_eab_bound = false;
     fp_attr_mask = 0;
@@ -1702,6 +2008,10 @@ void fp_init(void) {
     fp_uniforms_initialized = false;
     fp_last_tex = -1;
     fp_last_lightmapuv_set = -1;
+    fp_last_lighting = -1;
+    fp_last_modelview_valid = false;
+    fp_last_curcolor_valid = false;
+    fp_lighting_uploaded_revision = 0;
     for(int m = 0; m < FP_MATRIX_COUNT; m++) {
         fp_matrix_top[m] = 0;
         fp_mat_identity(fp_matrix_stack[m][0]);
@@ -1830,9 +2140,53 @@ void fp_init(void) {
     memset(fp_light_diffuse_valid, 0, sizeof(fp_light_diffuse_valid));
     memset(fp_light_ambient_valid, 0, sizeof(fp_light_ambient_valid));
     memset(fp_light_specular_valid, 0, sizeof(fp_light_specular_valid));
+    for(int i = 0; i < FP_MAX_LIGHTS; i++) {
+        fp_light_pos_eye[i][0] = 0.0f;
+        fp_light_pos_eye[i][1] = 0.0f;
+        fp_light_pos_eye[i][2] = 1.0f;
+        fp_light_pos_eye[i][3] = 0.0f;
+        fp_light_position[i][0] = 0.0f;
+        fp_light_position[i][1] = 0.0f;
+        fp_light_position[i][2] = 1.0f;
+        fp_light_diffuse[i][0] = fp_light_diffuse[i][1] = fp_light_diffuse[i][2] =
+            (i == 0) ? 1.0f : 0.0f;
+        fp_light_diffuse[i][3] = 1.0f;
+        fp_light_specular[i][0] = fp_light_specular[i][1] = fp_light_specular[i][2] =
+            (i == 0) ? 1.0f : 0.0f;
+        fp_light_specular[i][3] = 1.0f;
+        fp_light_ambient[i][0] = fp_light_ambient[i][1] = fp_light_ambient[i][2] = 0.0f;
+        fp_light_ambient[i][3] = 1.0f;
+        fp_light_atten[i][0] = 1.0f;
+        fp_light_atten[i][1] = 0.0f;
+        fp_light_atten[i][2] = 0.0f;
+        fp_light_atten[i][3] = -1.0f;
+        fp_light_spot[i][0] = 0.0f;
+        fp_light_spot[i][1] = 0.0f;
+        fp_light_spot[i][2] = -1.0f;
+        fp_light_spot[i][3] = 0.0f;
+    }
+    fp_light_model_ambient[0] = fp_light_model_ambient[1] = fp_light_model_ambient[2] = 0.2f;
+    fp_light_model_ambient[3] = 1.0f;
     fp_light_model_ambient_valid = false;
+    fp_light_model_local_viewer = false;
+    fp_light_model_two_side = false;
+    fp_mat_ambient[0] = fp_mat_ambient[1] = fp_mat_ambient[2] = 0.2f;
+    fp_mat_ambient[3] = 1.0f;
+    fp_mat_diffuse[0] = fp_mat_diffuse[1] = fp_mat_diffuse[2] = 0.8f;
+    fp_mat_diffuse[3] = 1.0f;
+    fp_mat_specular[0] = fp_mat_specular[1] = fp_mat_specular[2] = 0.0f;
+    fp_mat_specular[3] = 1.0f;
+    fp_mat_emission[0] = fp_mat_emission[1] = fp_mat_emission[2] = 0.0f;
+    fp_mat_emission[3] = 1.0f;
+    fp_mat_shininess = 0.0f;
+    fp_current_normal[0] = 0.0f;
+    fp_current_normal[1] = 0.0f;
+    fp_current_normal[2] = 1.0f;
+    fp_lighting_revision++;
+    if(fp_lighting_revision == 0) fp_lighting_revision = 1;
     fp_color_material_enabled = false;
     fp_color_material_configured = false;
+    fp_color_material_mode = GL_AMBIENT_AND_DIFFUSE;
     fp_gui_item_shading_active = false;
 #if LTW_ENABLE_PROBES
     fp_gui_item_trace_count = 0;
@@ -2045,7 +2399,11 @@ void fp_texcoord4f(GLfloat s, GLfloat t, GLfloat r, GLfloat q) {
 }
 void fp_texcoord2d(GLdouble s, GLdouble t) { fp_texcoord2f((GLfloat)s, (GLfloat)t); }
 
-void fp_normal3f(GLfloat x, GLfloat y, GLfloat z) { (void)x; (void)y; (void)z; /* 光照模拟未实现 */ }
+void fp_normal3f(GLfloat x, GLfloat y, GLfloat z) {
+    fp_current_normal[0] = x;
+    fp_current_normal[1] = y;
+    fp_current_normal[2] = z;
+}
 void fp_normal3fv(const GLfloat* v) { if(v) fp_normal3f(v[0], v[1], v[2]); }
 
 // ---- 客户端数组 ----
@@ -2197,9 +2555,159 @@ void fp_disable_client_state(GLenum cap) {
         default: break;
     }
 }
+// 从客户端数组读取一个元素的原始数值（支持 CPU 指针与 VBO 偏移）。
+// 返回 false 表示数组不可用/越界/类型不支持。
+static bool fp_read_client_array(const void* ptr, GLint abo, GLenum type,
+                                 GLint size, GLsizei stride, GLint index,
+                                 GLdouble out[4], GLint* out_count) {
+    if(index < 0 || size <= 0 || size > 4) return false;
+    size_t comp = fp_type_bytes(type);
+    if(comp == 0) return false;
+    size_t elem = comp * (size_t)size;
+    if(elem > 32) return false;
+    if(stride < 0) return false;
+    size_t step = stride > 0 ? (size_t)stride : elem;
+    size_t off = (size_t)index * step;
+    uint8_t buf[32];
+    if(abo == 0) {
+        if(!ptr) return false;
+        memcpy(buf, (const uint8_t*)ptr + off, elem);
+    } else {
+        if(!es3_functions.glMapBufferRange || !es3_functions.glUnmapBuffer) return false;
+        GLint old_abo = current_context ? (GLint)current_context->bound_buffers[0] : 0;
+        GLintptr buf_off = (GLintptr)((uintptr_t)ptr + off);
+        es3_functions.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)abo);
+        void* mapped = es3_functions.glMapBufferRange(GL_ARRAY_BUFFER, buf_off,
+                                                      (GLsizeiptr)elem, GL_MAP_READ_BIT);
+        if(!mapped) {
+            es3_functions.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)old_abo);
+            return false;
+        }
+        memcpy(buf, mapped, elem);
+        es3_functions.glUnmapBuffer(GL_ARRAY_BUFFER);
+        es3_functions.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)old_abo);
+    }
+    for(int i = 0; i < size; i++) {
+        const uint8_t* p = buf + (size_t)i * comp;
+        GLdouble value = 0.0;
+        switch(type) {
+            case GL_FLOAT: {
+                float f; memcpy(&f, p, sizeof(f)); value = (GLdouble)f; break;
+            }
+            case GL_DOUBLE: {
+                double d; memcpy(&d, p, sizeof(d)); value = d; break;
+            }
+            case GL_BYTE: {
+                int8_t x; memcpy(&x, p, sizeof(x)); value = (GLdouble)x; break;
+            }
+            case GL_UNSIGNED_BYTE: {
+                uint8_t x; memcpy(&x, p, sizeof(x)); value = (GLdouble)x; break;
+            }
+            case GL_SHORT: {
+                int16_t x; memcpy(&x, p, sizeof(x)); value = (GLdouble)x; break;
+            }
+            case GL_UNSIGNED_SHORT: {
+                uint16_t x; memcpy(&x, p, sizeof(x)); value = (GLdouble)x; break;
+            }
+            case GL_INT: {
+                int32_t x; memcpy(&x, p, sizeof(x)); value = (GLdouble)x; break;
+            }
+            case GL_UNSIGNED_INT: {
+                uint32_t x; memcpy(&x, p, sizeof(x)); value = (GLdouble)x; break;
+            }
+            default:
+                return false;
+        }
+        out[i] = value;
+    }
+    if(out_count) *out_count = size;
+    return true;
+}
+
+static GLfloat fp_color_array_component(GLdouble v, GLenum type) {
+    GLfloat f;
+    switch(type) {
+        case GL_BYTE: f = (GLfloat)(v / 127.0); return f < -1.0f ? -1.0f : f;
+        case GL_SHORT: f = (GLfloat)(v / 32767.0); return f < -1.0f ? -1.0f : f;
+        case GL_INT: f = (GLfloat)(v / 2147483647.0); return f < -1.0f ? -1.0f : f;
+        case GL_UNSIGNED_BYTE: f = (GLfloat)(v / 255.0); return f > 1.0f ? 1.0f : f;
+        case GL_UNSIGNED_SHORT: f = (GLfloat)(v / 65535.0); return f > 1.0f ? 1.0f : f;
+        case GL_UNSIGNED_INT: f = (GLfloat)(v / 4294967295.0); return f > 1.0f ? 1.0f : f;
+        default: return (GLfloat)v;
+    }
+}
+
+static GLfloat fp_normal_array_component(GLdouble v, GLenum type) {
+    switch(type) {
+        case GL_FLOAT:
+        case GL_DOUBLE:
+            return (GLfloat)v;
+        default: {
+            GLfloat f = fp_color_array_component(v, type);
+            return f < -1.0f ? -1.0f : (f > 1.0f ? 1.0f : f);
+        }
+    }
+}
+
+static bool fp_array_read_vertex(GLint index, GLfloat out[4]) {
+    if(!fp_client_vertex_enabled || fp_client_vertex_size <= 0) return false;
+    GLdouble v[4] = {0.0, 0.0, 0.0, 1.0};
+    GLint n = 0;
+    if(!fp_read_client_array(fp_client_vertex_ptr, fp_client_vertex_abo,
+                             fp_client_vertex_type, fp_client_vertex_size,
+                             fp_client_vertex_stride, index, v, &n)) return false;
+    out[0] = out[1] = out[2] = 0.0f;
+    out[3] = 1.0f;
+    for(int i = 0; i < n && i < 4; i++) out[i] = (GLfloat)v[i];
+    return true;
+}
+
+static void fp_array_read_color(GLint index) {
+    if(!fp_client_color_enabled || fp_client_color_size <= 0) return;
+    GLdouble v[4] = {0.0, 0.0, 0.0, 1.0};
+    GLint n = 0;
+    if(!fp_read_client_array(fp_client_color_ptr, fp_client_color_abo,
+                             fp_client_color_type, fp_client_color_size,
+                             fp_client_color_stride, index, v, &n)) return;
+    GLfloat c[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    for(int i = 0; i < n && i < 4; i++)
+        c[i] = fp_color_array_component(v[i], fp_client_color_type);
+    memcpy(fp_current_color, c, sizeof(c));
+}
+
+static void fp_array_read_normal(GLint index) {
+    if(!fp_client_normal_enabled) return;
+    GLdouble v[4] = {0.0, 0.0, 1.0, 1.0};
+    GLint n = 0;
+    if(!fp_read_client_array(fp_client_normal_ptr, fp_client_normal_abo,
+                             fp_client_normal_type, 3,
+                             fp_client_normal_stride, index, v, &n)) return;
+    for(int i = 0; i < 3; i++)
+        fp_current_normal[i] = fp_normal_array_component(v[i], fp_client_normal_type);
+}
+
+static void fp_array_read_texcoord(GLint index) {
+    if(!fp_client_texcoord_enabled || fp_client_texcoord_size <= 0) return;
+    GLdouble v[4] = {0.0, 0.0, 0.0, 1.0};
+    GLint n = 0;
+    if(!fp_read_client_array(fp_client_texcoord_ptr, fp_client_texcoord_abo,
+                             fp_client_texcoord_type, fp_client_texcoord_size,
+                             fp_client_texcoord_stride, index, v, &n)) return;
+    fp_current_texcoord[0] = n > 0 ? (GLfloat)v[0] : 0.0f;
+    fp_current_texcoord[1] = n > 1 ? (GLfloat)v[1] : 0.0f;
+    fp_current_texcoord[2] = n > 2 ? (GLfloat)v[2] : 0.0f;
+    fp_current_texcoord[3] = n > 3 ? (GLfloat)v[3] : 1.0f;
+}
+
 void fp_array_element(GLint i) {
-    // 从客户端数组取第 i 个顶点（未实现，客户端数组路径在 MC 1.12 中很少用）
-    (void)i;
+    if(!fp_immediate_active || i < 0) return;
+    GLfloat pos[4];
+    if(!fp_array_read_vertex(i, pos)) return;
+    fp_array_read_color(i);
+    fp_array_read_normal(i);
+    fp_array_read_texcoord(i);
+    if(pos[3] != 0.0f) fp_immediate_push(pos[0] / pos[3], pos[1] / pos[3], pos[2] / pos[3]);
+    else fp_immediate_push(pos[0], pos[1], pos[2]);
 }
 
 // ---- 纹理状态 ----
@@ -2349,23 +2857,34 @@ typedef struct {
     bool texture_enabled[FP_TEXENV_UNITS];
     bool alpha_test;
     bool lighting_enabled;
-    bool light_enabled[2];
+    bool light_enabled[FP_MAX_LIGHTS];
     bool color_material_enabled;
     bool normalize_enabled;
     bool rescale_normal_enabled;
     bool blend_enabled;
     GLboolean driver_enabled[FP_ATTRIB_DRIVER_CAP_COUNT];
     bool color_material_configured;
-    GLfloat light_position[2][3];
-    bool light_position_valid[2];
-    GLfloat light_diffuse[2][3];
-    bool light_diffuse_valid[2];
-    GLfloat light_ambient[2][3];
-    bool light_ambient_valid[2];
-    GLfloat light_specular[2][3];
-    bool light_specular_valid[2];
-    GLfloat light_model_ambient[3];
+    GLenum color_material_mode;
+    GLfloat light_position[FP_MAX_LIGHTS][3];
+    bool light_position_valid[FP_MAX_LIGHTS];
+    GLfloat light_pos_eye[FP_MAX_LIGHTS][4];
+    GLfloat light_diffuse[FP_MAX_LIGHTS][4];
+    bool light_diffuse_valid[FP_MAX_LIGHTS];
+    GLfloat light_ambient[FP_MAX_LIGHTS][4];
+    bool light_ambient_valid[FP_MAX_LIGHTS];
+    GLfloat light_specular[FP_MAX_LIGHTS][4];
+    bool light_specular_valid[FP_MAX_LIGHTS];
+    GLfloat light_atten[FP_MAX_LIGHTS][4];
+    GLfloat light_spot[FP_MAX_LIGHTS][4];
+    GLfloat light_model_ambient[4];
     bool light_model_ambient_valid;
+    bool light_model_local_viewer;
+    bool light_model_two_side;
+    GLfloat mat_ambient[4];
+    GLfloat mat_diffuse[4];
+    GLfloat mat_specular[4];
+    GLfloat mat_emission[4];
+    GLfloat mat_shininess;
     GLenum shade_model;
     GLfloat fog_color[4];
     GLfloat fog_density;
@@ -2374,6 +2893,7 @@ typedef struct {
     GLfloat fog_scale;
     GLint fog_mode;
     GLfloat current_color[4];
+    GLfloat current_normal[3];
     GLfloat current_texcoord[4];
     fp_matrix_mode_t current_matrix;
 } fp_attrib_snapshot_t;
@@ -2414,16 +2934,27 @@ void fp_push_attrib(GLbitfield mask) {
     }
     if(mask & GL_LIGHTING_BIT) {
         s->color_material_configured = fp_color_material_configured;
+        s->color_material_mode = fp_color_material_mode;
         memcpy(s->light_position, fp_light_position, sizeof(s->light_position));
         memcpy(s->light_position_valid, fp_light_position_valid, sizeof(s->light_position_valid));
+        memcpy(s->light_pos_eye, fp_light_pos_eye, sizeof(s->light_pos_eye));
         memcpy(s->light_diffuse, fp_light_diffuse, sizeof(s->light_diffuse));
         memcpy(s->light_diffuse_valid, fp_light_diffuse_valid, sizeof(s->light_diffuse_valid));
         memcpy(s->light_ambient, fp_light_ambient, sizeof(s->light_ambient));
         memcpy(s->light_ambient_valid, fp_light_ambient_valid, sizeof(s->light_ambient_valid));
         memcpy(s->light_specular, fp_light_specular, sizeof(s->light_specular));
         memcpy(s->light_specular_valid, fp_light_specular_valid, sizeof(s->light_specular_valid));
+        memcpy(s->light_atten, fp_light_atten, sizeof(s->light_atten));
+        memcpy(s->light_spot, fp_light_spot, sizeof(s->light_spot));
         memcpy(s->light_model_ambient, fp_light_model_ambient, sizeof(s->light_model_ambient));
         s->light_model_ambient_valid = fp_light_model_ambient_valid;
+        s->light_model_local_viewer = fp_light_model_local_viewer;
+        s->light_model_two_side = fp_light_model_two_side;
+        memcpy(s->mat_ambient, fp_mat_ambient, sizeof(s->mat_ambient));
+        memcpy(s->mat_diffuse, fp_mat_diffuse, sizeof(s->mat_diffuse));
+        memcpy(s->mat_specular, fp_mat_specular, sizeof(s->mat_specular));
+        memcpy(s->mat_emission, fp_mat_emission, sizeof(s->mat_emission));
+        s->mat_shininess = fp_mat_shininess;
         s->shade_model = fp_shade_model_state;
     }
     if(mask & GL_FOG_BIT) {
@@ -2436,6 +2967,7 @@ void fp_push_attrib(GLbitfield mask) {
     }
     if(mask & GL_CURRENT_BIT) {
         memcpy(s->current_color, fp_current_color, sizeof(s->current_color));
+        memcpy(s->current_normal, fp_current_normal, sizeof(s->current_normal));
         memcpy(s->current_texcoord, fp_current_texcoord, sizeof(s->current_texcoord));
     }
     if(mask & GL_TRANSFORM_BIT) {
@@ -2465,16 +2997,27 @@ void fp_pop_attrib(void) {
     }
     if(s->mask & GL_LIGHTING_BIT) {
         fp_color_material_configured = s->color_material_configured;
+        fp_color_material_mode = s->color_material_mode;
         memcpy(fp_light_position, s->light_position, sizeof(fp_light_position));
         memcpy(fp_light_position_valid, s->light_position_valid, sizeof(fp_light_position_valid));
+        memcpy(fp_light_pos_eye, s->light_pos_eye, sizeof(fp_light_pos_eye));
         memcpy(fp_light_diffuse, s->light_diffuse, sizeof(fp_light_diffuse));
         memcpy(fp_light_diffuse_valid, s->light_diffuse_valid, sizeof(fp_light_diffuse_valid));
         memcpy(fp_light_ambient, s->light_ambient, sizeof(fp_light_ambient));
         memcpy(fp_light_ambient_valid, s->light_ambient_valid, sizeof(fp_light_ambient_valid));
         memcpy(fp_light_specular, s->light_specular, sizeof(fp_light_specular));
         memcpy(fp_light_specular_valid, s->light_specular_valid, sizeof(fp_light_specular_valid));
+        memcpy(fp_light_atten, s->light_atten, sizeof(fp_light_atten));
+        memcpy(fp_light_spot, s->light_spot, sizeof(fp_light_spot));
         memcpy(fp_light_model_ambient, s->light_model_ambient, sizeof(fp_light_model_ambient));
         fp_light_model_ambient_valid = s->light_model_ambient_valid;
+        fp_light_model_local_viewer = s->light_model_local_viewer;
+        fp_light_model_two_side = s->light_model_two_side;
+        memcpy(fp_mat_ambient, s->mat_ambient, sizeof(fp_mat_ambient));
+        memcpy(fp_mat_diffuse, s->mat_diffuse, sizeof(fp_mat_diffuse));
+        memcpy(fp_mat_specular, s->mat_specular, sizeof(fp_mat_specular));
+        memcpy(fp_mat_emission, s->mat_emission, sizeof(fp_mat_emission));
+        fp_mat_shininess = s->mat_shininess;
         fp_shade_model_state = s->shade_model;
     }
     if(s->mask & GL_FOG_BIT) {
@@ -2487,11 +3030,13 @@ void fp_pop_attrib(void) {
     }
     if(s->mask & GL_CURRENT_BIT) {
         memcpy(fp_current_color, s->current_color, sizeof(fp_current_color));
+        memcpy(fp_current_normal, s->current_normal, sizeof(fp_current_normal));
         memcpy(fp_current_texcoord, s->current_texcoord, sizeof(fp_current_texcoord));
     }
     if(s->mask & GL_TRANSFORM_BIT) {
         fp_current_matrix = s->current_matrix;
     }
+    if(s->mask & (GL_ENABLE_BIT | GL_LIGHTING_BIT)) fp_lighting_dirty();
 }
 
 // ---- 绘制挂钩 ----
@@ -2638,6 +3183,55 @@ void fp_texture_upload_invalidate(void) {
 // POSITION_COLOR 矩形，之前忽略启用状态导致采样到上一个绑定的纹理）。
 // MathCode: 黑框修复——纹理采样必须同时满足“绑定了纹理”和
 // “GL_TEXTURE_2D 已启用”（桌面固定管线语义）。
+static GLint fp_color_material_mode_code(void) {
+    switch(fp_color_material_mode) {
+        case GL_AMBIENT: return 0;
+        case GL_DIFFUSE: return 1;
+        case GL_SPECULAR: return 2;
+        case GL_EMISSION: return 3;
+        case GL_AMBIENT_AND_DIFFUSE: return 4;
+        default: return 4;
+    }
+}
+
+static void fp_upload_lighting_uniforms(void) {
+    if(fp_lightmodelambient_loc >= 0)
+        es3_functions.glUniform4fv(fp_lightmodelambient_loc, 1, fp_light_model_ambient);
+    if(fp_colormaterial_loc >= 0)
+        es3_functions.glUniform1i(fp_colormaterial_loc, fp_color_material_enabled ? 1 : 0);
+    if(fp_colormaterialmode_loc >= 0)
+        es3_functions.glUniform1i(fp_colormaterialmode_loc, fp_color_material_mode_code());
+    if(fp_localviewer_loc >= 0)
+        es3_functions.glUniform1i(fp_localviewer_loc, fp_light_model_local_viewer ? 1 : 0);
+    if(fp_matambient_loc >= 0)
+        es3_functions.glUniform4fv(fp_matambient_loc, 1, fp_mat_ambient);
+    if(fp_matdiffuse_loc >= 0)
+        es3_functions.glUniform4fv(fp_matdiffuse_loc, 1, fp_mat_diffuse);
+    if(fp_matspecular_loc >= 0)
+        es3_functions.glUniform4fv(fp_matspecular_loc, 1, fp_mat_specular);
+    if(fp_matemsision_loc >= 0)
+        es3_functions.glUniform4fv(fp_matemsision_loc, 1, fp_mat_emission);
+    if(fp_matshininess_loc >= 0)
+        es3_functions.glUniform1f(fp_matshininess_loc, fp_mat_shininess);
+    GLint mask = 0;
+    for(int i = 0; i < FP_MAX_LIGHTS; i++) {
+        if(fp_light_enabled[i]) mask |= (1 << i);
+    }
+    if(fp_lightmask_loc >= 0) es3_functions.glUniform1i(fp_lightmask_loc, mask);
+    if(fp_lightpos_loc >= 0)
+        es3_functions.glUniform4fv(fp_lightpos_loc, FP_MAX_LIGHTS, &fp_light_pos_eye[0][0]);
+    if(fp_lightambient_loc >= 0)
+        es3_functions.glUniform4fv(fp_lightambient_loc, FP_MAX_LIGHTS, &fp_light_ambient[0][0]);
+    if(fp_lightdiffuse_loc >= 0)
+        es3_functions.glUniform4fv(fp_lightdiffuse_loc, FP_MAX_LIGHTS, &fp_light_diffuse[0][0]);
+    if(fp_lightspecular_loc >= 0)
+        es3_functions.glUniform4fv(fp_lightspecular_loc, FP_MAX_LIGHTS, &fp_light_specular[0][0]);
+    if(fp_lightatten_loc >= 0)
+        es3_functions.glUniform4fv(fp_lightatten_loc, FP_MAX_LIGHTS, &fp_light_atten[0][0]);
+    if(fp_lightspot_loc >= 0)
+        es3_functions.glUniform4fv(fp_lightspot_loc, FP_MAX_LIGHTS, &fp_light_spot[0][0]);
+}
+
 static void fp_set_default_uniforms(void) {
     GLfloat mvp[FP_MATRIX_SIZE];
     fp_mat_mul(mvp, fp_matrix_stack[FP_MATRIX_PROJECTION][fp_matrix_top[FP_MATRIX_PROJECTION]],
@@ -2649,7 +3243,8 @@ static void fp_set_default_uniforms(void) {
         if(fp_mvp_loc >= 0) es3_functions.glUniformMatrix4fv(fp_mvp_loc, 1, GL_FALSE, mvp);
         memcpy(fp_last_mvp, mvp, sizeof(fp_last_mvp));
     }
-    if(fp_gui_item_shading_active) {
+    GLint lighting = (fp_lighting_enabled && !fp_gui_item_shading_active) ? 1 : 0;
+    if(fp_gui_item_shading_active || lighting) {
         GLfloat normal_matrix[9];
         fp_normal_matrix(normal_matrix);
         if(!fp_uniforms_initialized ||
@@ -2658,6 +3253,8 @@ static void fp_set_default_uniforms(void) {
                 es3_functions.glUniformMatrix3fv(fp_normalmatrix_loc, 1, GL_FALSE, normal_matrix);
             memcpy(fp_last_gui_normal, normal_matrix, sizeof(fp_last_gui_normal));
         }
+    }
+    if(fp_gui_item_shading_active) {
         if(!fp_uniforms_initialized ||
            memcmp(fp_last_gui_light0, fp_light_position[0], sizeof(fp_last_gui_light0)) != 0) {
             if(fp_guilight0_loc >= 0)
@@ -2675,6 +3272,33 @@ static void fp_set_default_uniforms(void) {
                                           fp_light_position[1][1],
                                           fp_light_position[1][2]);
             memcpy(fp_last_gui_light1, fp_light_position[1], sizeof(fp_last_gui_light1));
+        }
+    }
+    if(!fp_uniforms_initialized || fp_last_lighting != lighting) {
+        if(fp_lighting_loc >= 0) es3_functions.glUniform1i(fp_lighting_loc, lighting);
+        fp_last_lighting = lighting;
+    }
+    if(lighting) {
+        const GLfloat* modelview =
+            fp_matrix_stack[FP_MATRIX_MODELVIEW][fp_matrix_top[FP_MATRIX_MODELVIEW]];
+        if(!fp_uniforms_initialized || !fp_last_modelview_valid ||
+           memcmp(fp_last_modelview, modelview, sizeof(fp_last_modelview)) != 0) {
+            if(fp_modelview_loc >= 0)
+                es3_functions.glUniformMatrix4fv(fp_modelview_loc, 1, GL_FALSE, modelview);
+            memcpy(fp_last_modelview, modelview, sizeof(fp_last_modelview));
+            fp_last_modelview_valid = true;
+        }
+        if(!fp_uniforms_initialized || !fp_last_curcolor_valid ||
+           memcmp(fp_last_curcolor, fp_current_color, sizeof(fp_last_curcolor)) != 0) {
+            if(fp_curcolor_loc >= 0)
+                es3_functions.glUniform4fv(fp_curcolor_loc, 1, fp_current_color);
+            memcpy(fp_last_curcolor, fp_current_color, sizeof(fp_last_curcolor));
+            fp_last_curcolor_valid = true;
+        }
+        if(!fp_uniforms_initialized ||
+           fp_lighting_uploaded_revision != fp_lighting_revision) {
+            fp_upload_lighting_uniforms();
+            fp_lighting_uploaded_revision = fp_lighting_revision;
         }
     }
     GLint gui_lighting = fp_gui_item_shading_active ? 1 : 0;
@@ -3032,6 +3656,9 @@ static void fp_rect_write_vertex(GLfloat* dst, const uint8_t* pos, const GLfloat
     dst[6] = color[3];
     dst[7] = 0.0f;
     dst[8] = 0.0f;
+    dst[9] = 0.0f;
+    dst[10] = 0.0f;
+    dst[11] = 1.0f;
 }
 
 // 提交排队的 F3 矩形。使用独立 CPU 缓冲，不触碰正在积攒的即时模式文字顶点；
@@ -3056,6 +3683,7 @@ static void fp_flush_rect_batch(void) {
     bool saved_client_uv1 = fp_client_uv1_active;
     bool saved_lm_const = fp_lightmap_const_active;
     bool saved_gui_shading = fp_gui_item_shading_active;
+    bool saved_lighting_enabled = fp_lighting_enabled;
     bool saved_nofarclip = fp_draw_nofarclip;
     bool saved_client_color_active = fp_client_color_active;
     GLfloat saved_proj[FP_MATRIX_SIZE];
@@ -3093,6 +3721,7 @@ static void fp_flush_rect_batch(void) {
     fp_client_uv1_active = false;
     fp_lightmap_const_active = false;
     fp_gui_item_shading_active = false;
+    fp_lighting_enabled = false; // F3 背景矩形保持固定管线无光照行为
     fp_draw_nofarclip = false;
     fp_client_color_active = false;
     fp_mat_identity(fp_matrix_stack[FP_MATRIX_PROJECTION][fp_matrix_top[FP_MATRIX_PROJECTION]]);
@@ -3107,12 +3736,14 @@ static void fp_flush_rect_batch(void) {
     es3_functions.glEnableVertexAttribArray(FP_ATTR_COLOR);
     es3_functions.glEnableVertexAttribArray(FP_ATTR_UV);
     es3_functions.glDisableVertexAttribArray(FP_ATTR_UV1);
-    es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
+    es3_functions.glEnableVertexAttribArray(FP_ATTR_NORMAL);
     es3_functions.glVertexAttribPointer(FP_ATTR_POS, 3, GL_FLOAT, GL_FALSE, FP_VERTEX_BYTES, NULL);
     es3_functions.glVertexAttribPointer(FP_ATTR_COLOR, 4, GL_FLOAT, GL_FALSE, FP_VERTEX_BYTES,
                                         (const void*)(3 * sizeof(GLfloat)));
     es3_functions.glVertexAttribPointer(FP_ATTR_UV, 2, GL_FLOAT, GL_FALSE, FP_VERTEX_BYTES,
                                         (const void*)(7 * sizeof(GLfloat)));
+    es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, GL_FLOAT, GL_FALSE, FP_VERTEX_BYTES,
+                                        (const void*)(9 * sizeof(GLfloat)));
     fp_invalidate_attr_cache();
 
     if(fp_rect_blend_enabled) es3_functions.glEnable(GL_BLEND);
@@ -3150,6 +3781,8 @@ static void fp_flush_rect_batch(void) {
     fp_client_uv1_active = saved_client_uv1;
     fp_lightmap_const_active = saved_lm_const;
     fp_gui_item_shading_active = saved_gui_shading;
+    fp_lighting_enabled = saved_lighting_enabled;
+    fp_lighting_dirty();
     fp_draw_nofarclip = saved_nofarclip;
     fp_client_color_active = saved_client_color_active;
     memcpy(fp_matrix_stack[FP_MATRIX_PROJECTION][fp_matrix_top[FP_MATRIX_PROJECTION]],
@@ -3328,6 +3961,33 @@ static size_t fp_type_bytes(GLenum type) {
     }
 }
 
+// 客户端法线数组类型 -> GLES vertexAttribPointer 类型/normalized。
+static bool fp_normal_gl_type(GLenum type, GLboolean* normalized, size_t* bytes) {
+    switch(type) {
+        case GL_BYTE:
+        case GL_UNSIGNED_BYTE:
+            *normalized = GL_TRUE;
+            *bytes = 1;
+            return true;
+        case GL_SHORT:
+        case GL_UNSIGNED_SHORT:
+            *normalized = GL_TRUE;
+            *bytes = 2;
+            return true;
+        case GL_INT:
+        case GL_UNSIGNED_INT:
+            *normalized = GL_TRUE;
+            *bytes = 4;
+            return true;
+        case GL_FLOAT:
+            *normalized = GL_FALSE;
+            *bytes = 4;
+            return true;
+        default:
+            return false;
+    }
+}
+
 // 把客户端交错数组上传到单个 VBO，并按各数组指针相对顶点指针的偏移
 // 设置 attribute（MC 1.12 的 Tessellator 用交错布局：stride 内依次是
 // 位置+纹理+颜色，glColorPointer/glTexCoordPointer 的指针指向块内偏移）。
@@ -3416,24 +4076,93 @@ static bool fp_upload_client_arrays(GLsizei count, bool uv1_touched) {
             fp_attr_disable(FP_ATTR_COLOR);
         }
         fp_attr_disable(FP_ATTR_NORMAL);
-        // 法线布局：ITEM 28B（offset 24）或 OLDMODEL 24B（offset 20），
-        // 必须与顶点同 stride 交错；只在本笔确认为 GUI 物品光照时绑定。
-        if(fp_gui_item_shading_active && fp_client_normal_enabled &&
-           fp_client_normal_abo == 0 &&
-           fp_client_normal_ptr && fp_client_vertex_ptr &&
-           fp_client_normal_type == GL_BYTE &&
-           fp_client_normal_stride == fp_client_vertex_stride) {
-            ptrdiff_t normal_off = (intptr_t)fp_client_normal_ptr -
-                                   (intptr_t)fp_client_vertex_ptr;
-            size_t normal_stride = fp_client_normal_stride
-                                       ? (size_t)fp_client_normal_stride : vsize;
-            if(normal_off >= 0 && normal_stride <= vsize &&
-               (size_t)normal_off + 3 <= normal_stride) {
-                fp_attr_enable(FP_ATTR_NORMAL);
-                es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, GL_BYTE, GL_TRUE,
-                                                    fp_client_normal_stride,
-                                                    (const void*)(intptr_t)normal_off);
+        // 法线布局：GUI 物品光照沿用 ITEM 28B / OLDMODEL 24B（GL_BYTE 交错）；
+        // 通用固定管线光照支持任意常见法线类型，与顶点同 stride 交错时直接
+        // 复用顶点 VBO，独立法线数组上传到 fp_vbo_normal。
+        bool normal_bound = false;
+        if((fp_gui_item_shading_active || fp_lighting_enabled) &&
+           fp_client_normal_enabled &&
+           (fp_client_normal_ptr || fp_client_normal_abo != 0)) {
+            GLboolean normal_norm = GL_FALSE;
+            size_t normal_bytes = 0;
+            if(fp_normal_gl_type(fp_client_normal_type, &normal_norm, &normal_bytes)) {
+                if(fp_gui_item_shading_active) {
+                    if(fp_client_normal_abo == 0 && fp_client_vertex_ptr &&
+                       fp_client_normal_type == GL_BYTE &&
+                       fp_client_normal_stride == fp_client_vertex_stride) {
+                        ptrdiff_t normal_off = (intptr_t)fp_client_normal_ptr -
+                                               (intptr_t)fp_client_vertex_ptr;
+                        size_t normal_stride = fp_client_normal_stride
+                                                   ? (size_t)fp_client_normal_stride : vsize;
+                        if(normal_off >= 0 && normal_stride <= vsize &&
+                           (size_t)normal_off + 3 <= normal_stride) {
+                            fp_attr_enable(FP_ATTR_NORMAL);
+                            es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, GL_BYTE, GL_TRUE,
+                                                                fp_client_normal_stride,
+                                                                (const void*)(intptr_t)normal_off);
+                            normal_bound = true;
+                        }
+                    }
+                } else if(fp_client_normal_abo == 0) {
+                    size_t eff_nstride = fp_client_normal_stride
+                                             ? (size_t)fp_client_normal_stride
+                                             : 3 * normal_bytes;
+                    size_t eff_vstride = fp_client_vertex_stride
+                                             ? (size_t)fp_client_vertex_stride : vsize;
+                    ptrdiff_t normal_off = (intptr_t)fp_client_normal_ptr -
+                                           (intptr_t)fp_client_vertex_ptr;
+                    bool interleaved = (eff_nstride == eff_vstride) &&
+                                       normal_off >= 0 &&
+                                       (size_t)normal_off + 3 * normal_bytes <= vsize;
+                    if(interleaved) {
+                        fp_attr_enable(FP_ATTR_NORMAL);
+                        es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3,
+                                                            fp_client_normal_type, normal_norm,
+                                                            fp_client_normal_stride,
+                                                            (const void*)(intptr_t)normal_off);
+                        normal_bound = true;
+                    } else if(fp_vbo_normal != 0 && count > 0 && eff_nstride >= 3 * normal_bytes) {
+                        size_t normal_total = eff_nstride * (size_t)count;
+                        if(normal_total / (size_t)count == eff_nstride) {
+                            glBindBuffer(GL_ARRAY_BUFFER, fp_vbo_normal);
+                            es3_functions.glBufferData(GL_ARRAY_BUFFER,
+                                                       (GLsizeiptr)normal_total,
+                                                       fp_client_normal_ptr, GL_STREAM_DRAW);
+                            fp_attr_enable(FP_ATTR_NORMAL);
+                            es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3,
+                                                                fp_client_normal_type, normal_norm,
+                                                                fp_client_normal_stride, NULL);
+                            normal_bound = true;
+                            glBindBuffer(GL_ARRAY_BUFFER, fp_vbo);
+                        }
+                    }
+                } else {
+                    // 顶点数据来自 CPU 指针、法线数组来自独立 VBO：GLES 允许
+                    // 不同 attribute 绑定不同 buffer，直接按法线 ABO 绑定。
+                    size_t eff_nstride = fp_client_normal_stride
+                                             ? (size_t)fp_client_normal_stride
+                                             : 3 * normal_bytes;
+                    ptrdiff_t normal_off = (intptr_t)fp_client_normal_ptr;
+                    if(eff_nstride >= 3 * normal_bytes && normal_off >= 0 &&
+                       (fp_client_normal_stride == 0 ||
+                        (size_t)normal_off + 3 * normal_bytes <= eff_nstride)) {
+                        glBindBuffer(GL_ARRAY_BUFFER, (GLuint)fp_client_normal_abo);
+                        fp_attr_enable(FP_ATTR_NORMAL);
+                        es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3,
+                                                            fp_client_normal_type, normal_norm,
+                                                            fp_client_normal_stride,
+                                                            fp_client_normal_ptr);
+                        normal_bound = true;
+                        glBindBuffer(GL_ARRAY_BUFFER, fp_vbo);
+                    }
+                }
             }
+        }
+        if(!normal_bound && (fp_gui_item_shading_active || fp_lighting_enabled)) {
+            es3_functions.glVertexAttrib3f(FP_ATTR_NORMAL,
+                                           fp_current_normal[0],
+                                           fp_current_normal[1],
+                                           fp_current_normal[2]);
         }
         // unit1（光照贴图）坐标 attribute：偏移 = 指针差（交错缓冲内）。
         // 只有本次绘制 MC 真实调用过 glTexCoordPointer(unit1)（uv1_touched）
@@ -3778,19 +4507,51 @@ bool fp_prepare_client_arrays(GLsizei count) {
         }
         GLint nbo = fp_client_normal_abo ? fp_client_normal_abo : old_abo;
         if(nbo != cbo) glBindBuffer(GL_ARRAY_BUFFER, (GLuint)nbo);
-        if(fp_gui_item_shading_active && fp_client_normal_enabled &&
-           fp_client_normal_abo == fp_client_vertex_abo &&
-           fp_client_normal_ptr && fp_client_normal_type == GL_BYTE &&
-           fp_client_normal_stride == fp_client_vertex_stride &&
-           (intptr_t)fp_client_normal_ptr >= 0 &&
-           (size_t)(intptr_t)fp_client_normal_ptr + 3 <=
-               (size_t)fp_client_normal_stride) {
-            fp_attr_enable(FP_ATTR_NORMAL);
-            es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, GL_BYTE, GL_TRUE,
-                                                fp_client_normal_stride,
-                                                fp_client_normal_ptr);
-        } else {
+        bool normal_bound = false;
+        if((fp_gui_item_shading_active || fp_lighting_enabled) &&
+           fp_client_normal_enabled) {
+            GLboolean normal_norm = GL_FALSE;
+            size_t normal_bytes = 0;
+            if(fp_normal_gl_type(fp_client_normal_type, &normal_norm, &normal_bytes)) {
+                if(fp_gui_item_shading_active) {
+                    if(fp_client_normal_abo == fp_client_vertex_abo &&
+                       fp_client_normal_ptr && fp_client_normal_type == GL_BYTE &&
+                       fp_client_normal_stride == fp_client_vertex_stride &&
+                       (intptr_t)fp_client_normal_ptr >= 0 &&
+                       (size_t)(intptr_t)fp_client_normal_ptr + 3 <=
+                           (size_t)fp_client_normal_stride) {
+                        fp_attr_enable(FP_ATTR_NORMAL);
+                        es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, GL_BYTE, GL_TRUE,
+                                                            fp_client_normal_stride,
+                                                            fp_client_normal_ptr);
+                        normal_bound = true;
+                    }
+                } else if(fp_client_normal_abo != 0) {
+                    size_t eff_nstride = fp_client_normal_stride
+                                             ? (size_t)fp_client_normal_stride
+                                             : 3 * normal_bytes;
+                    ptrdiff_t normal_off = (intptr_t)fp_client_normal_ptr;
+                    if(eff_nstride >= 3 * normal_bytes && normal_off >= 0 &&
+                       (fp_client_normal_stride == 0 ||
+                        (size_t)normal_off + 3 * normal_bytes <= eff_nstride)) {
+                        fp_attr_enable(FP_ATTR_NORMAL);
+                        es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3,
+                                                            fp_client_normal_type, normal_norm,
+                                                            fp_client_normal_stride,
+                                                            fp_client_normal_ptr);
+                        normal_bound = true;
+                    }
+                }
+            }
+        }
+        if(!normal_bound) {
             fp_attr_disable(FP_ATTR_NORMAL);
+            if(fp_gui_item_shading_active || fp_lighting_enabled) {
+                es3_functions.glVertexAttrib3f(FP_ATTR_NORMAL,
+                                               fp_current_normal[0],
+                                               fp_current_normal[1],
+                                               fp_current_normal[2]);
+            }
         }
         if(nbo != cbo) glBindBuffer(GL_ARRAY_BUFFER, (GLuint)cbo);
         if(cbo != old_abo) glBindBuffer(GL_ARRAY_BUFFER, (GLuint)old_abo);
@@ -4313,6 +5074,39 @@ static void fp_dl_restore_client_state(const fp_dl_client_snapshot_t* s) {
     fp_client_normal_ptr = (const void*)(intptr_t)s->normal_off;
 }
 
+// 显示列表客户端快照里的法线是否能直接从缓存的交错顶点 VBO 绑定。
+// 只支持与顶点同一步长的法线（快照只拷贝了顶点缓冲区间）；独立法线数组
+// 不会被快照捕获，回放时退回当前法线状态。
+static bool fp_dl_snapshot_normal_bindable(const fp_dl_client_snapshot_t* s,
+                                           size_t vsize,
+                                           GLboolean* normalized,
+                                           size_t* bytes) {
+    if(!s || !s->normal_enabled || s->normal_off < 0 || vsize == 0) return false;
+    GLboolean norm = GL_FALSE;
+    size_t nbytes = 0;
+    if(!fp_normal_gl_type(s->normal_type, &norm, &nbytes)) return false;
+    size_t eff_vstride = s->vertex_stride ? (size_t)s->vertex_stride : vsize;
+    size_t eff_nstride = s->normal_stride ? (size_t)s->normal_stride : 3 * nbytes;
+    if(eff_nstride != eff_vstride) return false;
+    if((size_t)s->normal_off + 3 * nbytes > vsize) return false;
+    if(normalized) *normalized = norm;
+    if(bytes) *bytes = nbytes;
+    return true;
+}
+
+static void fp_dl_bind_snapshot_normal(const fp_dl_client_snapshot_t* s, size_t vsize) {
+    GLboolean norm = GL_FALSE;
+    size_t nbytes = 0;
+    if(fp_dl_snapshot_normal_bindable(s, vsize, &norm, &nbytes)) {
+        es3_functions.glEnableVertexAttribArray(FP_ATTR_NORMAL);
+        es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, s->normal_type, norm,
+                                            s->normal_stride,
+                                            (const void*)(intptr_t)s->normal_off);
+    } else {
+        es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
+    }
+}
+
 bool fp_dl_capture_client_draw(GLenum mode, GLint first, GLsizei count,
                                bool indexed, GLenum itype, const void* indices) {
     if(!dl_is_compiling()) return false;
@@ -4716,6 +5510,7 @@ static bool fp_begin_dl_replay(void) {
     dl_replay_dirty = true;
     dl_last_uuse_color = !fp_client_color_active; // 强制首次缓存绘制重设 uUseColor
     dl_last_uv1_active = false;
+    dl_last_lighting_revision = 0;
     fp_gui_item_shading_active = false;
     dl_last_gui_shading = false;
     return true;
@@ -4788,6 +5583,7 @@ static void fp_end_dl_replay(void) {
     fp_gui_item_shading_active = false;
     dl_last_gui_shading = false;
     dl_last_uv1_active = false;
+    dl_last_lighting_revision = 0;
     fp_client_uv1_active = false;
 }
 
@@ -4851,18 +5647,8 @@ static bool fp_dl_build_client_cache(dl_op_entry_t* op, const dl_client_draw_pay
     } else {
         es3_functions.glDisableVertexAttribArray(FP_ATTR_COLOR);
     }
-    // GUI 物品光照：缓存 VAO 也必须带法线（旧代码只绑 POS/UV/COLOR，
-    // 箱子等 OLDMODEL/DL 回放笔 uGuiLighting 开着却没有 vNormal）。
-    if(snap->normal_enabled && snap->normal_type == GL_BYTE &&
-       snap->normal_off >= 0 && snap->normal_stride == snap->vertex_stride &&
-       (size_t)snap->normal_off + 3 <= vsize) {
-        es3_functions.glEnableVertexAttribArray(FP_ATTR_NORMAL);
-        es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, GL_BYTE, GL_TRUE,
-                                            snap->vertex_stride,
-                                            (const void*)(intptr_t)snap->normal_off);
-    } else {
-        es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
-    }
+    // GUI 物品光照与通用固定管线光照：缓存 VAO 必须带逐顶点法线。
+    fp_dl_bind_snapshot_normal(snap, vsize);
     // unit1（lightmap）坐标：缓存 VAO 也必须绑定 FP_ATTR_UV1，否则带
     // 逐顶点光照的显示列表绘制会退回无 lightmap（夜间全亮）。
     if(use_uv1) {
@@ -5034,9 +5820,10 @@ static void fp_dl_play_client_cached(dl_op_entry_t* op, const dl_client_draw_pay
     }
 #endif
     bool uv1_changed = (use_uv1 != dl_last_uv1_active);
+    bool lighting_changed = (fp_lighting_revision != dl_last_lighting_revision);
     fp_client_uv1_active = use_uv1;
     if(dl_replay_dirty || use_color != dl_last_uuse_color ||
-       gui_shading != dl_last_gui_shading || uv1_changed) {
+       gui_shading != dl_last_gui_shading || uv1_changed || lighting_changed) {
         fp_client_color_active = use_color;
         fp_gui_item_shading_active = gui_shading;
         fp_draw_nofarclip = false;
@@ -5044,7 +5831,17 @@ static void fp_dl_play_client_cached(dl_op_entry_t* op, const dl_client_draw_pay
         dl_last_uuse_color = use_color;
         dl_last_gui_shading = gui_shading;
         dl_last_uv1_active = use_uv1;
+        dl_last_lighting_revision = fp_lighting_revision;
         dl_replay_dirty = false;
+    }
+    // 缓存 VAO 没绑法线时，固定管线光照使用当前法线状态（桌面语义），
+    // 而不是依赖上下文里上一次遗留的 generic attribute 值。
+    if(fp_lighting_enabled && !gui_shading &&
+       !fp_dl_snapshot_normal_bindable(&p->snap, vsize, NULL, NULL)) {
+        es3_functions.glVertexAttrib3f(FP_ATTR_NORMAL,
+                                       fp_current_normal[0],
+                                       fp_current_normal[1],
+                                       fp_current_normal[2]);
     }
 
     if(dl_current_vao != op->cache_vao) {
@@ -5262,17 +6059,9 @@ static bool fp_dl_build_merged_cache(fp_dl_list_t* l) {
     } else {
         es3_functions.glDisableVertexAttribArray(FP_ATTR_COLOR);
     }
-    // 合并缓存同样要带法线（GUI 物品光照；格式一致已由兼容性检查保证）。
-    if(first_snap->normal_enabled && first_snap->normal_type == GL_BYTE &&
-       first_snap->normal_off >= 0 && first_snap->normal_stride == first_snap->vertex_stride &&
-       (size_t)first_snap->normal_off + 3 <= vsize) {
-        es3_functions.glEnableVertexAttribArray(FP_ATTR_NORMAL);
-        es3_functions.glVertexAttribPointer(FP_ATTR_NORMAL, 3, GL_BYTE, GL_TRUE,
-                                            first_snap->vertex_stride,
-                                            (const void*)(intptr_t)first_snap->normal_off);
-    } else {
-        es3_functions.glDisableVertexAttribArray(FP_ATTR_NORMAL);
-    }
+    // 合并缓存同样要带法线（GUI 物品光照/通用固定管线光照；格式一致已由兼容性检查保证）。
+    fp_dl_bind_snapshot_normal(first_snap, vsize);
+    l->merge.normal_bound = fp_dl_snapshot_normal_bindable(first_snap, vsize, NULL, NULL);
     // 合并缓存不接受 UV1 快照（fp_dl_merge_op_cacheable 已拒绝）；
     // 新 VAO 默认禁用，显式关闭以防属性状态残留。
     es3_functions.glDisableVertexAttribArray(FP_ATTR_UV1);
@@ -5321,8 +6110,9 @@ static bool fp_dl_try_play_merged(fp_dl_list_t* l) {
     fp_client_uv1_active = false;
     bool uv1_changed = dl_last_uv1_active;
     bool gui_shading = l->merge.gui_shading && fp_gui_standard_lighting();
+    bool lighting_changed = (fp_lighting_revision != dl_last_lighting_revision);
     if(dl_replay_dirty || l->merge.use_color != dl_last_uuse_color ||
-       gui_shading != dl_last_gui_shading || uv1_changed) {
+       gui_shading != dl_last_gui_shading || uv1_changed || lighting_changed) {
         fp_gui_item_shading_active = gui_shading;
         fp_draw_nofarclip = false;
         fp_set_default_uniforms();
@@ -5330,6 +6120,13 @@ static bool fp_dl_try_play_merged(fp_dl_list_t* l) {
         dl_last_uuse_color = l->merge.use_color;
         dl_last_gui_shading = gui_shading;
         dl_last_uv1_active = false;
+        dl_last_lighting_revision = fp_lighting_revision;
+    }
+    if(fp_lighting_enabled && !gui_shading && !l->merge.normal_bound) {
+        es3_functions.glVertexAttrib3f(FP_ATTR_NORMAL,
+                                       fp_current_normal[0],
+                                       fp_current_normal[1],
+                                       fp_current_normal[2]);
     }
 
     // 每次绘制前强制绑定自己的 VAO + EBO（不信任可能过期的跟踪值），

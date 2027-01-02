@@ -312,6 +312,38 @@ void glNormal3fv(const GLfloat* v) {
     if(!current_context) return;
     fp_normal3fv(v);
 }
+void glNormal3b(GLbyte x, GLbyte y, GLbyte z) {
+    if(!current_context) return;
+    fp_normal3f((GLfloat)x, (GLfloat)y, (GLfloat)z);
+}
+void glNormal3bv(const GLbyte* v) {
+    if(!current_context || !v) return;
+    fp_normal3f((GLfloat)v[0], (GLfloat)v[1], (GLfloat)v[2]);
+}
+void glNormal3d(GLdouble x, GLdouble y, GLdouble z) {
+    if(!current_context) return;
+    fp_normal3f((GLfloat)x, (GLfloat)y, (GLfloat)z);
+}
+void glNormal3dv(const GLdouble* v) {
+    if(!current_context || !v) return;
+    fp_normal3f((GLfloat)v[0], (GLfloat)v[1], (GLfloat)v[2]);
+}
+void glNormal3i(GLint x, GLint y, GLint z) {
+    if(!current_context) return;
+    fp_normal3f((GLfloat)x, (GLfloat)y, (GLfloat)z);
+}
+void glNormal3iv(const GLint* v) {
+    if(!current_context || !v) return;
+    fp_normal3f((GLfloat)v[0], (GLfloat)v[1], (GLfloat)v[2]);
+}
+void glNormal3s(GLshort x, GLshort y, GLshort z) {
+    if(!current_context) return;
+    fp_normal3f((GLfloat)x, (GLfloat)y, (GLfloat)z);
+}
+void glNormal3sv(const GLshort* v) {
+    if(!current_context || !v) return;
+    fp_normal3f((GLfloat)v[0], (GLfloat)v[1], (GLfloat)v[2]);
+}
 
 // ---- 客户端数组 ----
 void glVertexPointer(GLint size, GLenum type, GLsizei stride, const void* pointer) {
@@ -337,16 +369,144 @@ void glColorMaterial(GLenum face, GLenum mode) {
     fp_set_color_material(face, mode);
 }
 
+static int fp_light_param_count(GLenum pname) {
+    switch(pname) {
+        case GL_DIFFUSE:
+        case GL_AMBIENT:
+        case GL_SPECULAR:
+        case GL_POSITION:
+            return 4;
+        case GL_SPOT_DIRECTION:
+            return 3;
+        case GL_SPOT_EXPONENT:
+        case GL_SPOT_CUTOFF:
+        case GL_CONSTANT_ATTENUATION:
+        case GL_LINEAR_ATTENUATION:
+        case GL_QUADRATIC_ATTENUATION:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static int fp_light_model_param_count(GLenum pname) {
+    switch(pname) {
+        case GL_LIGHT_MODEL_AMBIENT: return 4;
+        case GL_LIGHT_MODEL_LOCAL_VIEWER:
+        case GL_LIGHT_MODEL_TWO_SIDE: return 1;
+        default: return 0;
+    }
+}
+
+static int fp_material_param_count(GLenum pname) {
+    switch(pname) {
+        case GL_AMBIENT:
+        case GL_DIFFUSE:
+        case GL_SPECULAR:
+        case GL_EMISSION:
+        case GL_AMBIENT_AND_DIFFUSE:
+            return 4;
+        case GL_SHININESS:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 void glLightfv(GLenum light, GLenum pname, const GLfloat* params) {
-    if(!current_context) return;
+    if(!current_context || !params) return;
     fp_flush_immediate_batch();
     fp_lightfv(light, pname, params);
 }
 
-void glLightModelfv(GLenum pname, const GLfloat* params) {
+void glLightf(GLenum light, GLenum pname, GLfloat param) {
     if(!current_context) return;
+    if(fp_light_param_count(pname) != 1) return;
+    GLfloat v[1] = {param};
+    fp_flush_immediate_batch();
+    fp_lightfv(light, pname, v);
+}
+
+void glLighti(GLenum light, GLenum pname, GLint param) {
+    if(!current_context) return;
+    if(fp_light_param_count(pname) != 1) return;
+    GLfloat v[1] = {(GLfloat)param};
+    fp_flush_immediate_batch();
+    fp_lightfv(light, pname, v);
+}
+
+void glLightiv(GLenum light, GLenum pname, const GLint* params) {
+    if(!current_context || !params) return;
+    int count = fp_light_param_count(pname);
+    if(count <= 0) return;
+    GLfloat v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for(int i = 0; i < count && i < 4; i++) v[i] = (GLfloat)params[i];
+    fp_flush_immediate_batch();
+    fp_lightfv(light, pname, v);
+}
+
+void glLightModelfv(GLenum pname, const GLfloat* params) {
+    if(!current_context || !params) return;
     fp_flush_immediate_batch();
     fp_light_modelfv(pname, params);
+}
+
+void glLightModelf(GLenum pname, GLfloat param) {
+    if(!current_context) return;
+    if(fp_light_model_param_count(pname) != 1) return;
+    GLfloat v[1] = {param};
+    fp_flush_immediate_batch();
+    fp_light_modelfv(pname, v);
+}
+
+void glLightModeli(GLenum pname, GLint param) {
+    if(!current_context) return;
+    if(fp_light_model_param_count(pname) != 1) return;
+    GLfloat v[1] = {(GLfloat)param};
+    fp_flush_immediate_batch();
+    fp_light_modelfv(pname, v);
+}
+
+void glLightModeliv(GLenum pname, const GLint* params) {
+    if(!current_context || !params) return;
+    int count = fp_light_model_param_count(pname);
+    if(count <= 0) return;
+    GLfloat v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for(int i = 0; i < count && i < 4; i++) v[i] = (GLfloat)params[i];
+    fp_flush_immediate_batch();
+    fp_light_modelfv(pname, v);
+}
+
+void glMaterialfv(GLenum face, GLenum pname, const GLfloat* params) {
+    if(!current_context || !params) return;
+    fp_flush_immediate_batch();
+    fp_materialfv(face, pname, params);
+}
+
+void glMaterialf(GLenum face, GLenum pname, GLfloat param) {
+    if(!current_context) return;
+    if(pname != GL_SHININESS) return;
+    GLfloat v[1] = {param};
+    fp_flush_immediate_batch();
+    fp_materialfv(face, pname, v);
+}
+
+void glMateriali(GLenum face, GLenum pname, GLint param) {
+    if(!current_context) return;
+    if(pname != GL_SHININESS) return;
+    GLfloat v[1] = {(GLfloat)param};
+    fp_flush_immediate_batch();
+    fp_materialfv(face, pname, v);
+}
+
+void glMaterialiv(GLenum face, GLenum pname, const GLint* params) {
+    if(!current_context || !params) return;
+    int count = fp_material_param_count(pname);
+    if(count <= 0) return;
+    GLfloat v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for(int i = 0; i < count && i < 4; i++) v[i] = (GLfloat)params[i];
+    fp_flush_immediate_batch();
+    fp_materialfv(face, pname, v);
 }
 // glClientActiveTexture 决定 glTexCoordPointer / glEnableClientState(GL_TEXTURE_COORD_ARRAY)
 // 作用于哪个纹理单元。GLES 没有此入口，桌面 MC 1.12 用它在 unit1 上设置

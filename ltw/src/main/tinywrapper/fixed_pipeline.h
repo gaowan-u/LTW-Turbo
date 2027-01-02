@@ -136,6 +136,7 @@ void fp_set_fixed_lighting_cap(GLenum cap, bool enabled);
 void fp_lightfv(GLenum light, GLenum pname, const GLfloat* params);
 void fp_light_modelfv(GLenum pname, const GLfloat* params);
 void fp_set_color_material(GLenum face, GLenum mode);
+void fp_materialfv(GLenum face, GLenum pname, const GLfloat* params);
 void fp_end_gui_item_shading(void);
 void fp_enable_client_state(GLenum cap);
 void fp_disable_client_state(GLenum cap);
