@@ -3445,13 +3445,12 @@ static void fp_set_default_uniforms(void) {
         }
     }
     // uLightMap 采样器固定绑定 unit1（lightmap 纹理所在单元），只需设一次。
-    // MathCode 2026-10-04【uColor 携带通道】收紧：仅 ITEM 图标笔（looks_item，
-    // fp_const_from_draw 标记）塞 lmuv 进 uColor.xy——此类笔 usecolor=1 用
-    // 顶点色，uColor 空闲。DL 生物回放笔 uselm=2 但 usecolor=0（无顶点色
-    // 数组，uColor 就是片元色）——绝不能塞，否则生物 = 纹理×(0,15,0) 纯绿
-    // （game21 实锤：夜间生物绿、白天玩家黄）。DL 笔的 lmuv 走恢复的
-    // uLightMapUV4 通道（shader 按 uUseColor 分流选择来源）。
-    if(uselightmap == 2 && fp_const_from_draw && fp_color_loc >= 0) {
+    // MathCode 2026-10-04【uColor 携带通道】收紧：仅 usecolor=1 的 ITEM 图标笔
+    // （有顶点色数组，fp_const_from_draw 标记）塞 lmuv 进 uColor.xy，uColor 空闲。
+    // 无顶点色数组的笔（DL 生物、箭矢 POSITION_TEX）usecolor=0，uColor 就是片元色，
+    // 绝不能塞，否则输出 (lmuv.x, lmuv.y, 0) 纯绿。它们统一走 uLightMapUV4 通道
+    // （shader 按 uUseColor 分流选择来源）。
+    if(uselightmap == 2 && fp_const_from_draw && usecolor == 1 && fp_color_loc >= 0) {
         GLfloat lm_color[4] = {
             fp_last_lightmap_uv_snap[0], fp_last_lightmap_uv_snap[1], 0.0f, 1.0f
         };
