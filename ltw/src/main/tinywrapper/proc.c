@@ -22,6 +22,7 @@
 #include "proc.h"
 #include "egl.h"
 #include "libraryinternal.h"
+#include "debug.h"
 #define GL_GLEXT_PROTOTYPES
 #include "GL/gl.h"
 #include "GL/glext.h"
@@ -71,8 +72,23 @@ __attribute__((used)) eglMustCastToProperFunctionPointerType glXGetProcAddress(c
     return eglGetProcAddress(procname);
 }
 
+#if LTW_ENABLE_PROBES
+// 探针构建下记录被 stub 兜底的未实现入口（每个名字只记一次），
+// 避免未实现功能在正常构建中静默吞掉且无迹可查。
+static void ltw_stub_trace(const char* procname) {
+    static char* seen[256];
+    static int seen_count = 0;
+    for(int i = 0; i < seen_count; i++) {
+        if(strcmp(seen[i], procname) == 0) return;
+    }
+    if(seen_count < 256) seen[seen_count++] = strdup(procname);
+    LTW_ERROR_PRINTF("[STUB] unresolved GL entry: %s", procname);
+}
+#endif
+
 // 用于生成一个以 "stub_" 前缀开头的函数名，并通过 dlsym 查找对应的函数指针
 static eglMustCastToProperFunctionPointerType resolve_stub(const char* procname) {
+    if(!procname) return NULL;
     size_t procnamelen = strlen(procname);
     if(procnamelen > (size_t)-1 - 6) return NULL;
     // 前缀 "stub_" 共 5 字节，加上函数名和结尾 NUL 共 procnamelen + 6 字节。
@@ -85,6 +101,9 @@ static eglMustCastToProperFunctionPointerType resolve_stub(const char* procname)
     stub_procname[stublen] = '\0';
     eglMustCastToProperFunctionPointerType func = dlsym(NULL, stub_procname);
     free(stub_procname);
+#if LTW_ENABLE_PROBES
+    if(func) ltw_stub_trace(procname);
+#endif
     return func;
 }
 

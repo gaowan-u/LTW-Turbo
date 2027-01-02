@@ -14,7 +14,6 @@
  */
 #include "egl.h"
 #include "unordered_map/int_hash.h"
-#include "string_utils.h"
 #include "env.h"
 #include "mempool.h"
 #include "debug.h"
@@ -107,6 +106,7 @@ static bool init_context(context_t* tw_context) {
 }
 
 static void free_context(context_t* tw_context) {
+    ltws_compat_cache_clear_context((const void*)tw_context);
     ltw_ebo_shadow_destroy(tw_context);
     if(tw_context->quads_expanded) free(tw_context->quads_expanded);
 

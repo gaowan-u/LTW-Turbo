@@ -76,6 +76,9 @@ typedef struct {
 
 static shader_cache_entry_t shader_cache[SHADER_CACHE_SIZE] = {0};
 static int shader_cache_count = 0;
+// 开放寻址索引：shader 编译查找从线性扫描 256 项降为 O(1)；只在缓存写入时重建。
+#define SHADER_CACHE_INDEX_SIZE (SHADER_CACHE_SIZE * 2)
+static int shader_cache_index[SHADER_CACHE_INDEX_SIZE];
 #ifdef SHADER_CACHE_STATS
 static uint64_t cache_hits = 0;
 static uint64_t cache_misses = 0;
@@ -99,18 +102,49 @@ static inline size_t hash_fnv1a(const char* str) {
     return hash;
 }
 
-static GLchar* cache_lookup(size_t hash1, size_t hash2, GLenum shader_type, GLint shader_version) {
-    for (int i = 0; i < shader_cache_count; i++) {
+static inline unsigned shader_cache_bucket(size_t hash1, size_t hash2,
+                                           GLenum shader_type, GLint shader_version) {
+    uint64_t x = (uint64_t)hash1 ^ ((uint64_t)hash2 * 0x9e3779b97f4a7c15ULL);
+    x ^= ((uint64_t)shader_type << 32) ^ (uint64_t)(uint32_t)shader_version;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (unsigned)x & (SHADER_CACHE_INDEX_SIZE - 1);
+}
+
+static void shader_cache_rebuild_index(void) {
+    memset(shader_cache_index, 0, sizeof(shader_cache_index));
+    for(int i = 0; i < shader_cache_count; i++) {
         shader_cache_entry_t* e = &shader_cache[i];
-        if (e->source_hash == hash1 && e->source_hash2 == hash2 &&
-            e->shader_type == shader_type && e->shader_version == shader_version &&
-            e->optimized_source != NULL) {
-            e->access_count++;
-            e->last_access = get_timestamp();
+        if(!e->optimized_source) continue;
+        unsigned idx = shader_cache_bucket(e->source_hash, e->source_hash2,
+                                           e->shader_type, e->shader_version);
+        while(shader_cache_index[idx] != 0) {
+            idx = (idx + 1) & (SHADER_CACHE_INDEX_SIZE - 1);
+        }
+        shader_cache_index[idx] = i + 1;
+    }
+}
+
+static GLchar* cache_lookup(size_t hash1, size_t hash2, GLenum shader_type, GLint shader_version) {
+    if(shader_cache_count > 0) {
+        unsigned idx = shader_cache_bucket(hash1, hash2, shader_type, shader_version);
+        while(shader_cache_index[idx] != 0) {
+            int slot = shader_cache_index[idx] - 1;
+            if(slot < shader_cache_count) {
+                shader_cache_entry_t* e = &shader_cache[slot];
+                if(e->source_hash == hash1 && e->source_hash2 == hash2 &&
+                   e->shader_type == shader_type && e->shader_version == shader_version &&
+                   e->optimized_source != NULL) {
+                    e->access_count++;
+                    e->last_access = get_timestamp();
 #ifdef SHADER_CACHE_STATS
-            cache_hits++;
+                    cache_hits++;
 #endif
-            return e->optimized_source;
+                    return e->optimized_source;
+                }
+            }
+            idx = (idx + 1) & (SHADER_CACHE_INDEX_SIZE - 1);
         }
     }
 #ifdef SHADER_CACHE_STATS
@@ -181,6 +215,7 @@ static void cache_store(size_t hash1, size_t hash2, GLenum shader_type,
     e->access_count = 1;
     e->last_access = get_timestamp();
     cache_total_memory += source_size;
+    shader_cache_rebuild_index();
 }
 
 #ifdef SHADER_CACHE_STATS
@@ -719,30 +754,80 @@ static bool ltws_mat4_inverse(float* out, const float* m) {
 
 typedef struct {
     GLuint program;
+    const void* ctx;
     GLint mvp, mv, proj, projinv;
     GLint fog_color, fog_density, fog_start, fog_end, fog_scale, fog_mode;
 } ltws_compat_uniform_cache_t;
 
-static ltws_compat_uniform_cache_t ltws_compat_cache[32];
+#define LTWS_COMPAT_CACHE_SIZE 32
+#define LTWS_COMPAT_INDEX_SIZE 64
+static ltws_compat_uniform_cache_t ltws_compat_cache[LTWS_COMPAT_CACHE_SIZE];
 static int ltws_compat_cache_count = 0;
+static int ltws_compat_cache_index[LTWS_COMPAT_INDEX_SIZE];
+
+static unsigned ltws_compat_bucket(GLuint program) {
+    uint32_t x = program;
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x & (LTWS_COMPAT_INDEX_SIZE - 1);
+}
+
+static void ltws_compat_cache_rebuild_index(void) {
+    memset(ltws_compat_cache_index, 0, sizeof(ltws_compat_cache_index));
+    for(int i = 0; i < ltws_compat_cache_count; i++) {
+        unsigned idx = ltws_compat_bucket(ltws_compat_cache[i].program);
+        while(ltws_compat_cache_index[idx] != 0) {
+            idx = (idx + 1) & (LTWS_COMPAT_INDEX_SIZE - 1);
+        }
+        ltws_compat_cache_index[idx] = i + 1;
+    }
+}
 
 static void ltws_compat_cache_remove(GLuint program) {
     for (int i = 0; i < ltws_compat_cache_count; i++) {
-        if (ltws_compat_cache[i].program == program) {
+        if (ltws_compat_cache[i].program == program &&
+            ltws_compat_cache[i].ctx == (const void*)current_context) {
             ltws_compat_cache_count--;
             if (i != ltws_compat_cache_count) {
                 ltws_compat_cache[i] = ltws_compat_cache[ltws_compat_cache_count];
             }
+            ltws_compat_cache_rebuild_index();
             return;
         }
     }
 }
 
-static ltws_compat_uniform_cache_t* ltws_compat_cache_get(GLuint program) {
-    for (int i = 0; i < ltws_compat_cache_count; i++) {
-        if (ltws_compat_cache[i].program == program) return &ltws_compat_cache[i];
+void ltws_compat_cache_clear_context(const void* ctx) {
+    int dst = 0;
+    for(int i = 0; i < ltws_compat_cache_count; i++) {
+        if(ltws_compat_cache[i].ctx != ctx) {
+            if(dst != i) ltws_compat_cache[dst] = ltws_compat_cache[i];
+            dst++;
+        }
     }
-    if (ltws_compat_cache_count >= 32) {
+    if(dst != ltws_compat_cache_count) {
+        ltws_compat_cache_count = dst;
+        ltws_compat_cache_rebuild_index();
+    }
+}
+
+static ltws_compat_uniform_cache_t* ltws_compat_cache_get(GLuint program) {
+    if(ltws_compat_cache_count > 0) {
+        unsigned idx = ltws_compat_bucket(program);
+        while(ltws_compat_cache_index[idx] != 0) {
+            int slot = ltws_compat_cache_index[idx] - 1;
+            if(slot < ltws_compat_cache_count &&
+               ltws_compat_cache[slot].program == program &&
+               ltws_compat_cache[slot].ctx == (const void*)current_context) {
+                return &ltws_compat_cache[slot];
+            }
+            idx = (idx + 1) & (LTWS_COMPAT_INDEX_SIZE - 1);
+        }
+    }
+    if (ltws_compat_cache_count >= LTWS_COMPAT_CACHE_SIZE) {
         // 程序数量极少；淘汰最旧条目而不是复用错误 program 的缓存位置。
         memmove(&ltws_compat_cache[0], &ltws_compat_cache[1],
                 (size_t)(ltws_compat_cache_count - 1) * sizeof(ltws_compat_cache[0]));
@@ -751,6 +836,7 @@ static ltws_compat_uniform_cache_t* ltws_compat_cache_get(GLuint program) {
     ltws_compat_uniform_cache_t* e = &ltws_compat_cache[ltws_compat_cache_count++];
     memset(e, 0, sizeof(*e));
     e->program = program;
+    e->ctx = (const void*)current_context;
     e->mvp      = es3_functions.glGetUniformLocation(program, "ltw_ModelViewProjectionMatrix");
     e->mv       = es3_functions.glGetUniformLocation(program, "ltw_ModelViewMatrix");
     e->proj     = es3_functions.glGetUniformLocation(program, "ltw_ProjectionMatrix");
@@ -761,6 +847,7 @@ static ltws_compat_uniform_cache_t* ltws_compat_cache_get(GLuint program) {
     e->fog_end     = es3_functions.glGetUniformLocation(program, "ltw_Fog.end");
     e->fog_scale   = es3_functions.glGetUniformLocation(program, "ltw_Fog.scale");
     e->fog_mode    = es3_functions.glGetUniformLocation(program, "ltw_Fog.mode");
+    ltws_compat_cache_rebuild_index();
     return e;
 }
 

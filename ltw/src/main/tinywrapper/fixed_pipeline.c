@@ -402,6 +402,9 @@ static GLfloat fp_last_alpharef = 0.0f;
 static GLint fp_last_uselightmap = -1;
 static GLint fp_last_lightmapuv_set = -1;
 static GLfloat fp_last_lightmap_uv[2] = {0.5f, 0.5f};
+static GLfloat fp_last_gui_normal[9];
+static GLfloat fp_last_gui_light0[3];
+static GLfloat fp_last_gui_light1[3];
 static GLint fp_last_nofarclip = -1;
 // 本次固定管线绘制是否为末地天空盒（关闭远平面裁剪，见 fp_is_end_sky_quad）
 static bool fp_draw_nofarclip = false;
@@ -1697,6 +1700,8 @@ void fp_init(void) {
     fp_restart_enabled = false;
     fp_attrib_reset();
     fp_uniforms_initialized = false;
+    fp_last_tex = -1;
+    fp_last_lightmapuv_set = -1;
     for(int m = 0; m < FP_MATRIX_COUNT; m++) {
         fp_matrix_top[m] = 0;
         fp_mat_identity(fp_matrix_stack[m][0]);
@@ -2647,18 +2652,30 @@ static void fp_set_default_uniforms(void) {
     if(fp_gui_item_shading_active) {
         GLfloat normal_matrix[9];
         fp_normal_matrix(normal_matrix);
-        if(fp_normalmatrix_loc >= 0)
-            es3_functions.glUniformMatrix3fv(fp_normalmatrix_loc, 1, GL_FALSE, normal_matrix);
-        if(fp_guilight0_loc >= 0)
-            es3_functions.glUniform3f(fp_guilight0_loc,
-                                      fp_light_position[0][0],
-                                      fp_light_position[0][1],
-                                      fp_light_position[0][2]);
-        if(fp_guilight1_loc >= 0)
-            es3_functions.glUniform3f(fp_guilight1_loc,
-                                      fp_light_position[1][0],
-                                      fp_light_position[1][1],
-                                      fp_light_position[1][2]);
+        if(!fp_uniforms_initialized ||
+           memcmp(fp_last_gui_normal, normal_matrix, sizeof(fp_last_gui_normal)) != 0) {
+            if(fp_normalmatrix_loc >= 0)
+                es3_functions.glUniformMatrix3fv(fp_normalmatrix_loc, 1, GL_FALSE, normal_matrix);
+            memcpy(fp_last_gui_normal, normal_matrix, sizeof(fp_last_gui_normal));
+        }
+        if(!fp_uniforms_initialized ||
+           memcmp(fp_last_gui_light0, fp_light_position[0], sizeof(fp_last_gui_light0)) != 0) {
+            if(fp_guilight0_loc >= 0)
+                es3_functions.glUniform3f(fp_guilight0_loc,
+                                          fp_light_position[0][0],
+                                          fp_light_position[0][1],
+                                          fp_light_position[0][2]);
+            memcpy(fp_last_gui_light0, fp_light_position[0], sizeof(fp_last_gui_light0));
+        }
+        if(!fp_uniforms_initialized ||
+           memcmp(fp_last_gui_light1, fp_light_position[1], sizeof(fp_last_gui_light1)) != 0) {
+            if(fp_guilight1_loc >= 0)
+                es3_functions.glUniform3f(fp_guilight1_loc,
+                                          fp_light_position[1][0],
+                                          fp_light_position[1][1],
+                                          fp_light_position[1][2]);
+            memcpy(fp_last_gui_light1, fp_light_position[1], sizeof(fp_last_gui_light1));
+        }
     }
     GLint gui_lighting = fp_gui_item_shading_active ? 1 : 0;
     if(!fp_uniforms_initialized || fp_last_guilighting != gui_lighting) {
@@ -2673,7 +2690,7 @@ static void fp_set_default_uniforms(void) {
         fp_last_nofarclip = nofarclip;
     }
     GLint usetex = (fp_bound_texture != 0 && fp_texture_enabled[0]) ? 1 : 0;
-    if(!fp_uniforms_initialized || fp_last_tex != 0) {
+    if(!fp_uniforms_initialized) {
         if(fp_tex_loc >= 0) es3_functions.glUniform1i(fp_tex_loc, 0);
         fp_last_tex = 0;
     }
@@ -2762,12 +2779,19 @@ static void fp_set_default_uniforms(void) {
     // glGetUniform 读回证明上传链一直正常）。
     if(fp_lightmapuv_loc >= 0) {
         if(fp_lightmap_const_active) {
-            es3_functions.glUniform4f(fp_lightmapuv_loc,
-                                      fp_last_lightmap_uv_snap[0],
-                                      fp_last_lightmap_uv_snap[1], 0.0f, 0.0f);
-            memcpy(fp_last_lightmap_uv, fp_last_lightmap_uv_snap, sizeof(fp_last_lightmap_uv));
+            if(!fp_uniforms_initialized || fp_last_lightmapuv_set != 1 ||
+               memcmp(fp_last_lightmap_uv, fp_last_lightmap_uv_snap,
+                      sizeof(fp_last_lightmap_uv)) != 0) {
+                es3_functions.glUniform4f(fp_lightmapuv_loc,
+                                          fp_last_lightmap_uv_snap[0],
+                                          fp_last_lightmap_uv_snap[1], 0.0f, 0.0f);
+                memcpy(fp_last_lightmap_uv, fp_last_lightmap_uv_snap,
+                       sizeof(fp_last_lightmap_uv));
+            }
+            fp_last_lightmapuv_set = 1;
+        } else {
+            fp_last_lightmapuv_set = 0;
         }
-        fp_last_lightmapuv_set = fp_lightmap_const_active ? 1 : 0;
     }
     // uLightMap 采样器固定绑定 unit1（lightmap 纹理所在单元），只需设一次。
     // MathCode 2026-10-04【uColor 携带通道】收紧：仅 ITEM 图标笔（looks_item，
@@ -2777,13 +2801,15 @@ static void fp_set_default_uniforms(void) {
     // （game21 实锤：夜间生物绿、白天玩家黄）。DL 笔的 lmuv 走恢复的
     // uLightMapUV4 通道（shader 按 uUseColor 分流选择来源）。
     if(uselightmap == 2 && fp_const_from_draw && fp_color_loc >= 0) {
-        es3_functions.glUniform4f(fp_color_loc,
-                                  fp_last_lightmap_uv_snap[0],
-                                  fp_last_lightmap_uv_snap[1], 0.0f, 1.0f);
-        fp_last_color[0] = fp_last_lightmap_uv_snap[0];
-        fp_last_color[1] = fp_last_lightmap_uv_snap[1];
-        fp_last_color[2] = 0.0f;
-        fp_last_color[3] = 1.0f;
+        GLfloat lm_color[4] = {
+            fp_last_lightmap_uv_snap[0], fp_last_lightmap_uv_snap[1], 0.0f, 1.0f
+        };
+        if(!fp_uniforms_initialized ||
+           memcmp(fp_last_color, lm_color, sizeof(fp_last_color)) != 0) {
+            es3_functions.glUniform4f(fp_color_loc, lm_color[0], lm_color[1],
+                                      lm_color[2], lm_color[3]);
+            memcpy(fp_last_color, lm_color, sizeof(fp_last_color));
+        }
     }
     // uLightMap 采样器固定绑定 unit1（lightmap 纹理所在单元），只需设一次。
     // 直接走 es3_functions 切换活动单元，避免 glActiveTexture 包装器

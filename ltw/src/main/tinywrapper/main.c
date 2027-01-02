@@ -18,7 +18,6 @@
 #include <stdbool.h>
 #include "GL/gl.h"
 #include <GLES3/gl3.h>
-#include "string_utils.h"
 #include <stdlib.h>
 #include <string.h>
 #include "proc.h"

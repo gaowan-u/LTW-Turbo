@@ -235,6 +235,7 @@ void fp_fogiv(GLenum pname, const GLint* params);
 // GLSL 1.20 固定管线内建兼容（实现在 shader_wrapper.c）
 bool ltws_program_is_compat(GLuint program);
 void ltws_compat_upload_uniforms(GLuint program);
+void ltws_compat_cache_clear_context(const void* ctx);
 
 // ---- Display list support ----
 // Minecraft <=1.12 renders entity models through glNewList/glCallList display
