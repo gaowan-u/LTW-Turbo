@@ -542,6 +542,8 @@ static bool fp_rescale_normal_enabled = false;
 // GLES 只有填充光栅化，没有桌面 GL_POLYGON_MODE；记录应用设置供查询返回，
 // 避免 glGetIntegerv(GL_POLYGON_MODE) 透传到 ES 驱动报 GL_INVALID_ENUM。
 static GLenum fp_polygon_mode = GL_FILL;
+// 桌面 GL_SHADE_MODEL 状态（默认 GL_SMOOTH），供 glGetIntegerv/glIsEnabled 查询。
+static GLenum fp_shade_model_state = 0x1D01; // GL_SMOOTH
 // 箭矢满亮开关（config.json arrowFullBright，默认关）：开启后 RenderArrow 这类
 // 无顶点 lightmap 的 POSITION_TEX 绘制使用 (240,240) 而不是当前实体光照。
 static bool fp_arrow_full_bright = false;
@@ -1147,6 +1149,12 @@ bool fp_query_fixed_state_int(GLenum pname, GLint* out) {
             // 通常只给一个 int 缓冲，这里只写第一个值避免越界。
             *out = (GLint)fp_polygon_mode;
             return true;
+        case GL_SHADE_MODEL:
+            *out = (GLint)fp_shade_model_state;
+            return true;
+        case GL_FOG_MODE:
+            *out = fp_fog_mode;
+            return true;
         case GL_LIGHT_MODEL_LOCAL_VIEWER:
             *out = fp_light_model_local_viewer ? 1 : 0;
             return true;
@@ -1168,6 +1176,19 @@ bool fp_query_fixed_state_float(GLenum pname, GLfloat* out) {
         *out = fp_alpha_ref;
         return true;
     }
+    // 桌面 GL 的向量/雾状态在 GLES 上同样没有对应查询，透传会报
+    // GL_INVALID_ENUM；必须写满调用方期望的分量数（4 个 float）。
+    if(pname == GL_FOG_COLOR) {
+        memcpy(out, fp_fog_color, sizeof(fp_fog_color));
+        return true;
+    }
+    if(pname == GL_CURRENT_COLOR) {
+        memcpy(out, fp_current_color, sizeof(fp_current_color));
+        return true;
+    }
+    if(pname == GL_FOG_DENSITY) { *out = fp_fog_density; return true; }
+    if(pname == GL_FOG_START)   { *out = fp_fog_start; return true; }
+    if(pname == GL_FOG_END)     { *out = fp_fog_end; return true; }
     GLint iv;
     if(fp_query_fixed_state_int(pname, &iv)) {
         *out = (GLfloat)iv;
@@ -2939,7 +2960,6 @@ typedef struct {
 } fp_attrib_snapshot_t;
 static fp_attrib_snapshot_t fp_attrib_stack[FP_ATTRIB_STACK_DEPTH];
 static int fp_attrib_depth = 0;
-static GLenum fp_shade_model_state = 0x1D01; // GL_SMOOTH
 
 static void fp_attrib_reset(void) {
     fp_attrib_depth = 0;

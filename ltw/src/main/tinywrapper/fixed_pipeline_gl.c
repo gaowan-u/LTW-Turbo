@@ -649,6 +649,8 @@ static int fp_doublev_count(GLenum pname) {
             return 2;
         case GL_BLEND_COLOR:
         case GL_COLOR_CLEAR_VALUE:
+        case GL_FOG_COLOR:
+        case GL_CURRENT_COLOR:
         case GL_VIEWPORT:
         case GL_SCISSOR_BOX:
             return 4;
@@ -685,7 +687,10 @@ void glGetBooleanv(GLenum pname, GLboolean* params) {
         return;
     }
     if(fp_query_fixed_state_float(pname, fv)) {
-        *params = fv[0] != 0.0f ? GL_TRUE : GL_FALSE;
+        int count = (pname == GL_FOG_COLOR || pname == GL_CURRENT_COLOR) ? 4 : 1;
+        for(int i = 0; i < count; i++) {
+            params[i] = fv[i] != 0.0f ? GL_TRUE : GL_FALSE;
+        }
         return;
     }
     es3_functions.glGetBooleanv(pname, params);

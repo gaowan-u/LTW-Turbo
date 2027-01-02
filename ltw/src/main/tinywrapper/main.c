@@ -561,6 +561,16 @@ void glDisable(GLenum cap) {
     es3_functions.glDisable(cap);
 }
 
+GLboolean glIsEnabled(GLenum cap) {
+    if(!current_context) return GL_FALSE;
+    // 桌面固定管线能力在 GLES 上非法，查询会报 GL_INVALID_ENUM；
+    // 返回 LTW 跟踪的状态（GL_TEXTURE_2D 按当前活动纹理单元）。
+    GLint state = 0;
+    if(fp_query_fixed_state_int(cap, &state)) return state ? GL_TRUE : GL_FALSE;
+    if(is_fixed_function_cap(cap)) return GL_FALSE;
+    return es3_functions.glIsEnabled(cap);
+}
+
 void glBindTexture(GLenum target, GLuint texture) {
     if(!current_context) return;
     fp_flush_immediate_batch();

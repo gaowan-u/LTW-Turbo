@@ -41,8 +41,6 @@ void stub_glPixelStoref() {
 }
 void stub_glReadBuffer() {
 }
-void stub_glIsEnabled() {
-}
 void stub_glGetPointerv() {
 }
 void stub_glCopyTexImage1D() {
